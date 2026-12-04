@@ -1,5 +1,7 @@
 # tcldb
 
+[![tests](https://github.com/mobilemindtech/tcldb/actions/workflows/tests.yml/badge.svg)](https://github.com/mobilemindtech/tcldb/actions/workflows/tests.yml)
+
 A Tcl micro ORM built on [TDBC](https://core.tcl-lang.org/tdbc) and TclOO.
 
 - Connection pool with lazy connections
@@ -599,7 +601,8 @@ try {
 - **Entities are TclOO objects.** Call `destroy` on them when you no longer need them, for example after going through a large `find_all`.
 - **SQLite `:memory:`.** Every connection is a separate database, so use `pool_size 1`.
 - **Relations.** Only `belongs_to` and `has_one`; no collections.
-- **Only tested on SQLite.** The MySQL and PostgreSQL code paths (generated ids, `OFFSET` without `LIMIT`, the empty-list subquery for `IN`) have not been run against those databases. On PostgreSQL, the empty-list subquery returns an untyped `NULL` and may need a cast.
+- **Tested on SQLite and MySQL 8.4; PostgreSQL is untested.** Its code paths (generated ids, `OFFSET` without `LIMIT`, the empty-list subquery for `IN`) have not run against a real server. The empty-list subquery returns an untyped `NULL` and may need a cast there.
+- **MySQL DDL is not transactional.** If a migration fails after a `CREATE TABLE`, the table stays even though the migration is not marked as applied.
 - **Logging.** Uses tcllib's `logger` with the services `::tcldb::db`, `::tcldb::sql`, `::tcldb::record`, `::tcldb::migrations` and `::tcldb::connection::pool`. For example, `logger::setlevel warn` silences debug output.
 
 ## Tests
@@ -614,6 +617,17 @@ The suite uses temporary SQLite databases and exits with a non-zero status when 
 tclsh tests/record.test
 tclsh tests/all.tcl -match 'rel_*'
 ```
+
+**MySQL integration tests.** `tests/mysql.test` runs the same features against a real MySQL server. Its tests are skipped unless `TCLDB_MYSQL_PASSWORD` is set. The database must already exist; the tests create and drop their own tables.
+
+```sh
+mysql -u root -p -e 'CREATE DATABASE tcldb_test'
+TCLDB_MYSQL_USER=root TCLDB_MYSQL_PASSWORD=secret TCLDB_MYSQL_DB=tcldb_test make test-mysql
+```
+
+Optional variables: `TCLDB_MYSQL_HOST` (default `localhost`), `TCLDB_MYSQL_PORT`, and `TCLDB_MYSQL_REQUIRED=1`, which makes the run fail instead of skipping when MySQL is unreachable.
+
+**CI.** GitHub Actions runs the whole suite, SQLite and MySQL 8.4, on Tcl 8.6 and Tcl 9.0 for every push and pull request (`.github/workflows/tests.yml`).
 
 ## License
 

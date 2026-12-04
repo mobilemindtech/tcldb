@@ -21,7 +21,7 @@ DOCS    := README.md $(wildcard LICENSE)
 
 INSTALL_DIR := $(DESTDIR)$(LIBDIR)/$(PACKAGE)
 
-.PHONY: all help install uninstall test check-deps version
+.PHONY: all help install uninstall test test-mysql check-deps version
 
 all: help
 
@@ -30,7 +30,8 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  check-deps   check that the required Tcl packages are available"
-	@echo "  test         run the test suite"
+	@echo "  test         run the test suite (mysql tests only with TCLDB_MYSQL_PASSWORD)"
+	@echo "  test-mysql   run the mysql integration tests (needs TCLDB_MYSQL_* variables)"
 	@echo "  install      install into $(INSTALL_DIR)"
 	@echo "  uninstall    remove $(INSTALL_DIR)"
 	@echo "  version      print the package version"
@@ -57,6 +58,12 @@ check-deps:
 
 test:
 	$(TCLSH) tests/all.tcl
+
+# TCLDB_MYSQL_USER (root), TCLDB_MYSQL_PASSWORD, TCLDB_MYSQL_DB (tcldb_test),
+# TCLDB_MYSQL_HOST (localhost), TCLDB_MYSQL_PORT
+test-mysql:
+	@test -n "$$TCLDB_MYSQL_PASSWORD" || { echo "set TCLDB_MYSQL_PASSWORD (and TCLDB_MYSQL_USER, TCLDB_MYSQL_DB)"; exit 1; }
+	$(TCLSH) tests/all.tcl -file mysql.test
 
 install:
 	@test -n "$(LIBDIR)" || { echo "could not detect LIBDIR, set it: make install LIBDIR=..."; exit 1; }

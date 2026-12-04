@@ -54,14 +54,18 @@ namespace eval ::tcldb::record {
   variable QueryMulti {-join -native -exists -not_exists}
 
   # Configure a class as a model. Must be called inside the class definition.
+  #
+  # The configuration is validated here and stored in the class (method
+  # tcldb_model_config); the Domain is created on first use. This works on
+  # Tcl 8.6, where a definition script cannot get the name of its class.
   proc DBRecord {cfg} {
-    variable Models
-
-    set cls [uplevel 1 self]
-
     set cfg [::tcldb::util::config $cfg {
       table_name {} fields {} belongs_to {} has_one {} datasource {}
-    } "DBRecord $cls"]
+    } DBRecord]
+
+    # validate now, so a bad definition fails when the class is created
+    set probe [::tcldb::record::Domain new DBRecord $cfg]
+    $probe destroy
 
     uplevel 1 {superclass ::tcldb::record::DBModel}
 
@@ -75,26 +79,35 @@ namespace eval ::tcldb::record {
         "::tcldb::record::WithTx \[self\] $action \[expr {\[info level\] - 1}\] {*}\$args"]
     }
     uplevel 1 [list self method domain {} "::tcldb::record::Lookup \[self\]"]
-
-    if {[dict exists $Models $cls]} {
-      catch {[dict get $Models $cls] destroy}
-    }
-    dict set Models $cls [::tcldb::record::Domain new $cls $cfg]
+    uplevel 1 [list self method tcldb_model_config {} [list return $cfg]]
     return
   }
 
-  # Domain object of a class (or of its closest registered superclass)
+  # Domain object of a class (or of its closest model superclass).
+  # Domains are created on first use and rebuilt when the class is
+  # redefined with another configuration.
   proc Lookup {cls} {
     variable Models
     set queue [list $cls]
     while {[llength $queue] > 0} {
       set queue [lassign $queue c]
-      if {[dict exists $Models $c]} {
-        return [dict get $Models $c]
+      if {![info object isa class $c]} {
+        continue
       }
-      if {[info object isa class $c]} {
-        lappend queue {*}[info class superclasses $c]
+      if {"tcldb_model_config" in [info object methods $c]} {
+        set cfg [$c tcldb_model_config]
+        if {[dict exists $Models $c]} {
+          lassign [dict get $Models $c] domain dcfg
+          if {$dcfg eq $cfg} {
+            return $domain
+          }
+          catch {$domain destroy}
+        }
+        set domain [::tcldb::record::Domain new $c $cfg]
+        dict set Models $c [list $domain $cfg]
+        return $domain
       }
+      lappend queue {*}[info class superclasses $c]
     }
     return -code error -errorcode {TCLDB MODEL} "class $cls is not a DBRecord model"
   }

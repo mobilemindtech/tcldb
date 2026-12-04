@@ -1,0 +1,69 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Tcl ${{ matrix.tcl }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        tcl: ["8.6", "9.0.2"]
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: tcldb
+          MYSQL_DATABASE: tcldb_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptcldb --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+
+    env:
+      # throwaway credentials of the mysql service container above
+      TCLDB_MYSQL_HOST: 127.0.0.1
+      TCLDB_MYSQL_PORT: 3306
+      TCLDB_MYSQL_USER: root
+      TCLDB_MYSQL_PASSWORD: tcldb
+      TCLDB_MYSQL_DB: tcldb_test
+      TCLDB_MYSQL_REQUIRED: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Tcl build
+        if: matrix.tcl != '8.6'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/tcl-${{ matrix.tcl }}
+            ~/.local/tcl-libs/tcllib
+          key: tcl-${{ matrix.tcl }}-tcllib-2-0-${{ runner.os }}-${{ hashFiles('.github/scripts/setup-tcl.sh') }}
+
+      - name: Install Tcl and dependencies
+        run: .github/scripts/setup-tcl.sh "${{ matrix.tcl }}"
+
+      - name: Check dependencies
+        run: make check-deps TCLSH="$TCLSH"
+
+      - name: Run tests (SQLite and MySQL)
+        run: make test TCLSH="$TCLSH"
+
+      - name: Install package
+        run: |
+          make install TCLSH="$TCLSH" LIBDIR="$RUNNER_TEMP/lib"
+          cd "$RUNNER_TEMP"
+          echo 'puts "tcldb [package require tcldb]"' \
+            | TCLLIBPATH="$RUNNER_TEMP/lib $TCLLIBPATH" "$TCLSH"

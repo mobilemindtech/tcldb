@@ -1,0 +1,360 @@
+#!/usr/bin/env tclsh
+# MySQL integration tests. Skipped unless TCLDB_MYSQL_PASSWORD is set:
+#
+#   TCLDB_MYSQL_USER=root TCLDB_MYSQL_PASSWORD=... TCLDB_MYSQL_DB=tcldb_test \
+#     tclsh tests/mysql.test
+#
+# Optional: TCLDB_MYSQL_HOST (default localhost), TCLDB_MYSQL_PORT,
+# TCLDB_MYSQL_REQUIRED=1 (fail when mysql is not available, used by CI).
+# The database must exist; the tests create and drop their own tables.
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+proc mysql_args {} {
+  set args [list \
+    -user [expr {[info exists ::env(TCLDB_MYSQL_USER)] ? $::env(TCLDB_MYSQL_USER) : "root"}] \
+    -passwd $::env(TCLDB_MYSQL_PASSWORD) \
+    -db [expr {[info exists ::env(TCLDB_MYSQL_DB)] ? $::env(TCLDB_MYSQL_DB) : "tcldb_test"}] \
+    -host [expr {[info exists ::env(TCLDB_MYSQL_HOST)] ? $::env(TCLDB_MYSQL_HOST) : "localhost"}]]
+  if {[info exists ::env(TCLDB_MYSQL_PORT)]} {
+    lappend args -port $::env(TCLDB_MYSQL_PORT)
+  }
+  return $args
+}
+
+proc mysql_available {} {
+  if {![info exists ::env(TCLDB_MYSQL_PASSWORD)]} { return 0 }
+  if {[catch {package require tdbc::mysql}]} { return 0 }
+  if {[catch {
+    set ds [DataSource new driver mysql pool_size 1 connection_args [mysql_args]]
+    $ds select {SELECT 1}
+    $ds destroy
+  } err]} {
+    puts stderr "mysql not available: $err"
+    return 0
+  }
+  return 1
+}
+
+testConstraint mysql [mysql_available]
+
+# CI sets TCLDB_MYSQL_REQUIRED=1: fail instead of silently skipping
+if {![testConstraint mysql] && [info exists ::env(TCLDB_MYSQL_REQUIRED)]
+    && $::env(TCLDB_MYSQL_REQUIRED)} {
+  error "mysql tests are required (TCLDB_MYSQL_REQUIRED) but mysql is not available"
+}
+
+if {![testConstraint mysql]} {
+  cleanup_dbs
+  cleanupTests
+  return
+}
+
+set ::tables {profile person company country t_items tcldb_migrations t_mig_a t_mig_b}
+
+proc my_ds {args} {
+  DataSource new driver mysql pool_size 3 connection_args [mysql_args] {*}$args
+}
+
+proc drop_tables {ds} {
+  $ds exec {SET FOREIGN_KEY_CHECKS = 0}
+  foreach t $::tables {
+    $ds exec "DROP TABLE IF EXISTS $t"
+  }
+  $ds exec {SET FOREIGN_KEY_CHECKS = 1}
+}
+
+proc create_tables {ds} {
+  drop_tables $ds
+  $ds exec {CREATE TABLE country (
+    id_ int auto_increment primary key, code_ varchar(10) not null) ENGINE=InnoDB}
+  $ds exec {CREATE TABLE company (
+    id_ int auto_increment primary key, name_ varchar(100) not null,
+    country_id_ int null) ENGINE=InnoDB}
+  $ds exec {CREATE TABLE person (
+    id_ int auto_increment primary key, name_ varchar(100) not null,
+    company_id_ int null, age_ int null) ENGINE=InnoDB}
+  $ds exec {CREATE TABLE profile (
+    id_ int auto_increment primary key, person_id_ int not null,
+    bio_ varchar(200) null) ENGINE=InnoDB}
+  $ds exec {CREATE TABLE t_items (
+    id_ int auto_increment primary key, name_ varchar(100) not null,
+    qty_ int null) ENGINE=InnoDB}
+}
+
+namespace eval ::my {
+  namespace import ::tcldb::record::DBRecord
+
+  oo::class create Country {
+    DBRecord {
+      table_name country
+      fields { id {{id_ int key}} code {{code_ string}} }
+    }
+  }
+  oo::class create Company {
+    DBRecord {
+      table_name company
+      fields {
+        id         {{id_ int key} {json ID int}}
+        name       {{name_ string} {json NAME string}}
+        country_id {{country_id_ int}}
+      }
+      belongs_to { country {class Country fk country_id} }
+    }
+  }
+  oo::class create Person {
+    DBRecord {
+      table_name person
+      fields {
+        id         {{id_ int key} {json ID int}}
+        name       {{name_ string} {json NAME string}}
+        company_id {{company_id_ int} {json COMPANY_ID int}}
+      }
+      belongs_to { company {class Company fk company_id} }
+      has_one { profile {class Profile fk person_id} }
+    }
+  }
+  oo::class create Profile {
+    DBRecord {
+      table_name profile
+      fields { id {{id_ int key}} person_id {{person_id_ int}} bio {{bio_ string}} }
+    }
+  }
+}
+
+proc setup {} {
+  set ::tcldb::ds [my_ds]
+  create_tables $::tcldb::ds
+}
+
+proc teardown {} {
+  drop_tables $::tcldb::ds
+  $::tcldb::ds destroy
+  set ::tcldb::ds {}
+}
+
+# BR/Acme <- ana (profile), bob ; US/Globex <- carl ; dave without company
+proc seed {} {
+  set br [::my::Country new code BR]; $br save
+  set us [::my::Country new code US]; $us save
+  set acme [::my::Company new name Acme]; $acme related country $br; $acme save
+  set globex [::my::Company new name Globex]; $globex related country $us; $globex save
+  foreach {n c} [list ana $acme bob $acme carl $globex] {
+    set p [::my::Person new name $n]; $p related company $c; $p save
+  }
+  [::my::Person new name dave] save
+  set ana [::my::Person find {name = :n} {n ana}]
+  [::my::Profile new person_id [$ana prop id] bio {ana bio}] save
+}
+
+proc pnames {list} { lmap p $list { $p prop name } }
+
+# ------------------------------------------------------------- DataSource
+
+test mysql_driver {} -constraints mysql -setup setup -cleanup teardown -body {
+  list [$::tcldb::ds driver] [$::tcldb::ds select_one {SELECT 1 + 1}]
+} -result {mysql 2}
+
+test mysql_insert_returns_id {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  list [$ds insert t_items {name_ a}] [$ds insert t_items {name_ b qty_ 2}]
+} -result {1 2}
+
+test mysql_insert_id_per_connection {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  set c [$ds open]
+  $ds exec {INSERT INTO t_items (name_) VALUES ('x')} {} -transaction $c
+  $ds exec {INSERT INTO t_items (name_) VALUES ('y')} {} -transaction $c
+  # another connection: its own LAST_INSERT_ID
+  set id [$ds insert t_items {name_ z}]
+  $ds close $c
+  set id
+} -result 3
+
+test mysql_crud_helpers {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  set id [$ds insert t_items {name_ a qty_ 1}]
+  $ds update t_items [list id_ $id] {name_ b qty_ {}} -null_empty 1
+  set row [$ds select_one {SELECT name_, qty_ IS NULL FROM t_items WHERE id_ = :id} [list id $id]]
+  list $row [$ds count t_items] [$ds delete t_items [list id_ $id]] [$ds count t_items]
+} -result {{b 1} 1 1 0}
+
+test mysql_select_dicts_and_nulls {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  $ds insert t_items {name_ a}
+  list [$ds select_dicts {SELECT name_, qty_ FROM t_items}] [$ds select {SELECT name_, qty_ FROM t_items}]
+} -result {{{name_ a}} {{a {}}}}
+
+test mysql_offset_without_limit {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  foreach n {a b c d} { $ds insert t_items [list name_ $n] }
+  list [$ds all t_items {name_} -orderby name_ -offset 2] \
+    [$ds all t_items {name_} -orderby {name_ desc} -limit 2 -offset 1]
+} -result {{c d} {c b}}
+
+test mysql_list_params {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  foreach n {a b c d} { $ds insert t_items [list name_ $n] }
+  list \
+    [$ds select {SELECT name_ FROM t_items WHERE name_ IN (:n) ORDER BY name_} {n {d b}} -list n] \
+    [$ds select_one {SELECT COUNT(*) FROM t_items WHERE id_ IN (:ids)} {ids {}} -list ids] \
+    [$ds select_one {SELECT COUNT(*) FROM t_items WHERE id_ NOT IN (:ids)} {ids {}} -list ids]
+} -result {{b d} 0 4}
+
+test mysql_insert_many {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  set rows {}
+  for {set i 1} {$i <= 1200} {incr i} { lappend rows [list name_ n$i qty_ $i] }
+  lappend rows {name_ last}
+  list [$ds insert_many t_items $rows] [$ds count t_items] \
+    [$ds select_one {SELECT SUM(qty_), COUNT(qty_) FROM t_items}]
+} -result {1201 1201 {720600 1200}}
+
+test mysql_insert_many_atomic {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  list [catch {$ds insert_many t_items {{name_ a} {name_ b} {qty_ 1}} -batch 1}] [$ds count t_items]
+} -result {1 0}
+
+# ------------------------------------------------------------- transactions
+
+test mysql_tx_commit_rollback {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  $ds with_transaction { $ds insert t_items {name_ kept} }
+  catch {
+    $ds with_transaction {
+      $ds insert t_items {name_ lost}
+      error boom
+    }
+  }
+  list [$ds select {SELECT name_ FROM t_items}] [[$ds pool] busy_count]
+} -result {kept 0}
+
+test mysql_tx_nested_and_new {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  catch {
+    $ds with_transaction {
+      $ds with_new_transaction {
+        $ds insert t_items {name_ independent}
+      }
+      $ds with_transaction {
+        $ds insert t_items {name_ joined}
+      }
+      error boom
+    }
+  }
+  $ds select {SELECT name_ FROM t_items}
+} -result independent
+
+test mysql_tx_isolation {} -constraints mysql -setup setup -cleanup teardown -body {
+  set ds $::tcldb::ds
+  $ds with_transaction {
+    $ds insert t_items {name_ pending}
+    # not committed yet: invisible to a new transaction on another connection
+    set ::outside [$ds with_new_transaction { $ds count t_items }]
+    set ::inside [$ds count t_items]
+  }
+  list $::outside $::inside [$ds count t_items]
+} -result {0 1 1}
+
+# ------------------------------------------------------------------- models
+
+test mysql_model_crud {} -constraints mysql -setup setup -cleanup teardown -body {
+  set p [::my::Person new name ana]
+  $p save
+  set id [$p prop id]
+  $p prop name anna
+  $p save
+  set g [::my::Person get $id]
+  list $id [$g prop name] [$g to_json_string] [$g delete] [::my::Person count]
+} -result {1 anna {{"ID":1,"NAME":"anna","COMPANY_ID":null}} 1 0}
+
+test mysql_model_relations_where {} -constraints mysql -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::my::Person find_all {company.name = :c} {c Acme} -orderby name]] \
+    [pnames [::my::Person find_all {company.country.code = :c} {c US}]] \
+    [pnames [::my::Person find_all {company_id IS NOT NULL} -orderby {company.name desc name}]] \
+    [::my::Person count {profile.id IS NULL}]
+} -result {{ana bob} carl {carl ana bob} 3}
+
+test mysql_model_fetch {} -constraints mysql -setup {setup; seed} -cleanup teardown -body {
+  set out {}
+  foreach p [::my::Person find_all -fetch {company.country profile} -orderby name] {
+    set c [$p related company]
+    set pr [$p related profile]
+    lappend out [list [$p prop name] \
+      [expr {$c eq "" ? "-" : "[$c prop name]/[[$c related country] prop code]"}] \
+      [expr {$pr eq "" ? "-" : [$pr prop bio]}]]
+  }
+  set out
+} -result {{ana Acme/BR {ana bio}} {bob Acme/BR -} {carl Globex/US -} {dave - -}}
+
+test mysql_model_lazy {} -constraints mysql -setup {setup; seed} -cleanup teardown -body {
+  set carl [::my::Person find {name = :n} {n carl}]
+  set dave [::my::Person find {name = :n} {n dave}]
+  list [[[$carl related company] related country] prop code] [$dave related company]
+} -result {US {}}
+
+test mysql_model_exists_and_list {} -constraints mysql -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::my::Person find_all -exists profile]] \
+    [pnames [::my::Person find_all -not_exists company]] \
+    [pnames [::my::Person find_all -exists {company {country.code IN (:cc)}} -params {cc {US}} -list cc]] \
+    [pnames [::my::Person find_all {name IN (:n)} {n {bob dave}} -list n -orderby {name desc}]] \
+    [::my::Person count {id IN (:ids)} {ids {}} -list ids]
+} -result {ana dave carl {dave bob} 0}
+
+test mysql_model_subquery_and_native {} -constraints mysql -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::my::Person find_all {id IN (SELECT person_id_ FROM profile WHERE bio_ = :b)} {b {ana bio}}]] \
+    [pnames [::my::Person find_all -native {X0.company_id_ IS NULL}]] \
+    [pnames [::my::Person find_all -orderby name -limit 2 -offset 1]] \
+    [pnames [::my::Person find_all -orderby name -offset 3]]
+} -result {ana dave {bob carl} dave}
+
+test mysql_model_unset_relation_writes_null {} -constraints mysql -setup {setup; seed} -cleanup teardown -body {
+  set ana [::my::Person find {name = :n} {n ana}]
+  $ana related company {}
+  $ana save
+  $::tcldb::ds select_one {SELECT company_id_ IS NULL FROM person WHERE name_ = 'ana'}
+} -result 1
+
+test mysql_model_insert_many {} -constraints mysql -setup setup -cleanup teardown -body {
+  set n [::my::Person insert_many [list [::my::Person new name a] {name b} [::my::Person new name c]]]
+  list $n [pnames [::my::Person find_all -orderby name]]
+} -result {3 {a b c}}
+
+test mysql_model_transaction {} -constraints mysql -setup setup -cleanup teardown -body {
+  catch {
+    ::my::Person with_transaction {
+      [::my::Person new name lost] save
+      ::my::Person with_new_transaction {
+        [::my::Person new name kept] save
+      }
+      error boom
+    }
+  }
+  pnames [::my::Person find_all]
+} -result kept
+
+# ---------------------------------------------------------------- migrations
+
+test mysql_migrations {} -constraints mysql -setup setup -cleanup {
+  file delete -force $d
+  teardown
+} -body {
+  set d [file join [temporaryDirectory] tcldb_mysql_mig_[pid]]
+  file mkdir $d
+  set f [open [file join $d 001_a.sql] w]
+  puts $f "CREATE TABLE t_mig_a (id_ int auto_increment primary key, v_ varchar(10)) ENGINE=InnoDB;\nINSERT INTO t_mig_a (v_) VALUES ('a;b');"
+  close $f
+  set f [open [file join $d 002_b.sql] w]
+  puts $f "CREATE TABLE t_mig_b (x_ int);\nINSERT INTO nope VALUES (1);"
+  close $f
+  set ds $::tcldb::ds
+  set r [catch {::tcldb::migrations::run $d $ds}]
+  set applied [::tcldb::migrations::list_migrations $ds]
+  set again [catch {::tcldb::migrations::run $d $ds}]
+  list $r $applied [$ds select_one {SELECT v_ FROM t_mig_a}] $again
+} -result {1 1 {{a;b}} 1}
+
+cleanup_dbs
+cleanupTests
