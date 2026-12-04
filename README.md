@@ -6,6 +6,8 @@ A Tcl micro ORM built on [TDBC](https://core.tcl-lang.org/tdbc) and TclOO.
 - `DataSource` with SQL helpers, bound parameters and real transactions (nested, joined or independent)
 - Active-record models declared with a small DSL
 - Relations (`belongs_to`, `has_one`): filter and order by related fields with automatic `LEFT JOIN`s, eager load in a single query (`-fetch`), or lazy load on demand
+- `IN` with list parameters, `EXISTS`/`NOT EXISTS` on relations, subqueries and native conditions
+- Multi-row inserts (`insert_many`)
 - SQL builder that maps logical field names to physical columns
 - SQL file migrations
 - JSON output for models
@@ -26,6 +28,7 @@ Supported drivers: `sqlite3`, `mysql`, `postgres` (and `odbc` for plain SQL).
   - [Defining a model](#defining-a-model)
   - [Creating, updating and deleting](#creating-updating-and-deleting)
   - [Queries](#queries)
+  - [IN, EXISTS, subqueries and native conditions](#in-exists-subqueries-and-native-conditions)
   - [Relations](#relations)
   - [Transactions in models](#transactions-in-models)
   - [JSON](#json)
@@ -157,6 +160,16 @@ $ds select_dicts {SELECT id_, name_ FROM person}                           ;# ->
 
 `NULL` values come back as empty strings in list results.
 
+**List parameters (`IN`).** TDBC binds a parameter as a single value. Name the parameters that hold lists with `-list`, and every `:name` is expanded into one bound parameter per value:
+
+```tcl
+$ds select {SELECT * FROM person WHERE id_ IN (:ids)} {ids {1 2 3}} -list ids
+# WHERE id_ IN (:ids__1, :ids__2, :ids__3)
+$ds exec {DELETE FROM person WHERE name_ IN (:names)} {names {{Ana Maria} Bob}} -list names
+```
+
+An empty list becomes an empty subquery, so `IN (:ids)` matches nothing and `NOT IN (:ids)` matches every row. `-list` is accepted by `exec`, `select`, `select_one`, `select_dicts` and `where`.
+
 ### CRUD helpers
 
 These helpers work on physical table and column names. Table, column and `ORDER BY` names are checked against a strict identifier pattern, so they cannot be used for SQL injection.
@@ -172,11 +185,16 @@ $ds first person {id_ name_} [list id_ $id]               ;# -> first row by key
 $ds all person {id_ name_} -orderby {name_ desc} -limit 10 -offset 20
 $ds where person {name_} {id_ > :min} {min 10} -orderby name_ -limit 5
 $ds where_first person {name_} {id_ > :min} {min 10}
+$ds where person {name_} {id_ IN (:ids)} {ids {1 2}} -list ids
+
+$ds insert_many person {{name_ Ana age_ 30} {name_ Bob} {name_ Carl age_ 25}}   ;# -> 3
+$ds insert_many person $rows -batch 500                   ;# rows per statement
 ```
 
 - `insert` reads the generated id on the same connection that ran the INSERT (`last_insert_rowid()`, `LAST_INSERT_ID()` or `lastval()`).
 - An empty column list (`{}`) selects `*`.
 - `OFFSET` without `-limit` works on every driver.
+- `insert_many` builds multi-row `INSERT ... VALUES (...), (...)` statements and runs them in one transaction: either every row is inserted or none is. It joins the current transaction if there is one. The columns are the union of the keys of all rows, and a row without a column gets `NULL`. The default batch size keeps each statement under 999 parameters, which old SQLite versions require. It returns the number of rows inserted; the generated ids are not returned.
 
 ### Transactions
 
@@ -293,6 +311,16 @@ $p delete        ;# delete by key -> affected rows
 
 `save` runs inside a transaction, joining the current one if there is one. `save`, `update` and `delete` accept `-transaction $conn`.
 
+To insert many rows at once, pass entities or dicts with field names:
+
+```tcl
+Person insert_many [list [Person new name Ana] [Person new name Bob]]   ;# -> 2
+Person insert_many {{name Carl active 1} {name Dave company_id 3}}
+Person insert_many $people -batch 500
+```
+
+It uses the multi-row inserts of `$ds insert_many`, so it is atomic. Empty fields are written as `NULL`, and the generated keys are **not** set on the entities. Use `save` when you need them.
+
 ### Queries
 
 ```tcl
@@ -320,7 +348,51 @@ Arguments: `?where? ?params? ?options?`. The where clause uses **field names**, 
 | `-fetch {rel rel.sub ...}` | Eager load relations |
 | `-join sql` | Raw join (repeatable) |
 | `-native sql` | Raw condition, combined with `AND` (repeatable) |
+| `-list {name ...}` | Parameters that hold lists, expanded in `IN (:name)` |
+| `-exists {rel ?cond?}` | `EXISTS` subquery on a relation (repeatable) |
+| `-not_exists {rel ?cond?}` | `NOT EXISTS` subquery on a relation (repeatable) |
 | `-transaction conn` | Run on this connection |
+
+### IN, EXISTS, subqueries and native conditions
+
+**`IN` with a list.** Declare the parameter with `-list`. An empty list matches nothing with `IN` and everything with `NOT IN`:
+
+```tcl
+Person find_all {id IN (:ids)} {ids {1 2 3}} -list ids
+Person find_all {name NOT IN (:names)} {names {Ana Bob}} -list names
+Person count {company.name IN (:c)} {c {Acme Globex}} -list c
+```
+
+**`EXISTS` / `NOT EXISTS` on a relation.** These take `{relation ?condition?}`. The condition uses the **fields of the related model**, and can follow that model's own relations:
+
+```tcl
+Person find_all -exists profile                                   ;# people with a profile
+Person find_all -not_exists company                               ;# people without a company
+Person find_all -exists {profile {bio LIKE :b}} -params {b %tcl%}
+Person find_all {active = 1} -exists {company {country.code IN (:cc)}} -params {cc {BR US}} -list cc
+Person count -not_exists profile
+```
+
+```sql
+-- Person find_all -exists {company {name = :c}}
+SELECT ... FROM person X0
+WHERE EXISTS (SELECT 1 FROM company X0E1 WHERE (X0E1.name_ = :c) AND (X0E1.id_ = X0.company_id_))
+```
+
+Unlike a `LEFT JOIN` filter, `EXISTS` never repeats rows. The relation must be a direct one (`company`, not `company.country`); use the condition to reach further.
+
+**Subqueries.** A parenthesized subquery inside the where clause, `(SELECT ...)` or `(WITH ...)`, is kept exactly as written: field names inside it are **not** translated. Write it with physical table and column names:
+
+```tcl
+Person find_all {id IN (SELECT person_id_ FROM profile WHERE bio_ LIKE :b) AND name = :n} {b %tcl% n Ana}
+```
+
+**Native conditions.** `-native` adds raw SQL, combined with `AND`. It can be repeated and it uses the same parameters. The base table alias is `X0`:
+
+```tcl
+Person find_all {name LIKE :n} {n A%} -native {X0.created_at_ > date('now', '-7 days')}
+Person find_all -native {X0.id_ % 2 = 0} -native {X0.active_ = :a} -params {a 1}
+```
 
 ### Relations
 
@@ -461,7 +533,7 @@ set cols {id {id_ int key} name {name_ string}}
 # sql {SELECT ... WHERE X0.name_ = :_p1 AND X0.id_ > :_p2} params {_p1 Ana _p2 3} layout {...}
 ```
 
-It also accepts `-count`, `-groupby`, `-cols`, `-alias`, `-join`, `-native`, `-fetch` and `-dialect sqlite3|mysql|postgres`. Relations are described either with static specs (`-relations`) or with a resolver command (`-resolver`):
+It also accepts `-count`, `-groupby`, `-cols`, `-alias`, `-join`, `-native`, `-fetch`, `-list`, `-exists`, `-not_exists` and `-dialect sqlite3|mysql|postgres`. `::tcldb::sqlbuilder::expand_lists sql params names ?dialect?` expands list parameters in any SQL. Relations are described either with static specs (`-relations`) or with a resolver command (`-resolver`):
 
 ```tcl
 set rels {
@@ -527,6 +599,7 @@ try {
 - **Entities are TclOO objects.** Call `destroy` on them when you no longer need them, for example after going through a large `find_all`.
 - **SQLite `:memory:`.** Every connection is a separate database, so use `pool_size 1`.
 - **Relations.** Only `belongs_to` and `has_one`; no collections.
+- **Only tested on SQLite.** The MySQL and PostgreSQL code paths (generated ids, `OFFSET` without `LIMIT`, the empty-list subquery for `IN`) have not been run against those databases. On PostgreSQL, the empty-list subquery returns an untyped `NULL` and may need a cast.
 - **Logging.** Uses tcllib's `logger` with the services `::tcldb::db`, `::tcldb::sql`, `::tcldb::record`, `::tcldb::migrations` and `::tcldb::connection::pool`. For example, `logger::setlevel warn` silences debug output.
 
 ## Tests

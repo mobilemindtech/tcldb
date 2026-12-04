@@ -30,6 +30,9 @@ namespace eval ::tcldb::sqlbuilder {
   #   -alias X0           base table alias
   #   -join sql           raw join (repeatable)
   #   -native sql         raw condition AND-ed with where (repeatable)
+  #   -exists {rel ?cond?}      EXISTS subquery on a relation (repeatable)
+  #   -not_exists {rel ?cond?}  NOT EXISTS subquery on a relation (repeatable)
+  #   -list {name ...}    params holding lists, expanded in `IN (:name)`
   #   -fetch {rel rel.sub}  select the columns of related tables (eager load)
   #   -relations dict     static relation specs (see Relation below)
   #   -resolver cmd       command prefix called with a relation path (list),
@@ -42,6 +45,7 @@ namespace eval ::tcldb::sqlbuilder {
   #   local     column on the parent side of the join
   #   remote    column on the related side of the join
   #   relations nested relation specs (only for -relations)
+  #   resolver  resolver for the relations of the related table (optional)
   #
   # @return dict {sql params layout}, layout is a list of
   #         {path fields} for each group of selected columns (base path is "")
@@ -52,8 +56,8 @@ namespace eval ::tcldb::sqlbuilder {
     lassign [::tcldb::util::parse $args 0 {
       -where {} -params {} -replacements {} -orderby {} -groupby {}
       -limit -1 -offset -1 -cols {} -alias X0 -fetch {}
-      -relations {} -resolver {} -dialect sqlite3
-    } {-count} {-join -native}] _ opts
+      -relations {} -resolver {} -dialect sqlite3 -list {} -prefix X
+    } {-count -one} {-join -native -exists -not_exists}] _ opts
 
     if {$debug} {
       ${log}::debug "ARGS: $args"
@@ -68,7 +72,9 @@ namespace eval ::tcldb::sqlbuilder {
       relations [dict get $opts -relations] \
       resolver [dict get $opts -resolver] \
       joins {} \
-      next 1]
+      prefix [dict get $opts -prefix] \
+      next 1 \
+      sub 0]
 
     # where
     set pn 0
@@ -88,6 +94,11 @@ namespace eval ::tcldb::sqlbuilder {
     if {[string trim $where] ne ""} { lappend conds [string trim $where] }
     foreach native [dict get $opts -native] {
       lappend conds [string trim $native]
+    }
+    foreach {opt negate} {-exists 0 -not_exists 1} {
+      foreach item [dict get $opts $opt] {
+        lappend conds [ExistsCond ctx $item $negate $params [dict get $opts -dialect]]
+      }
     }
     set where_sql ""
     if {[llength $conds] == 1} {
@@ -126,6 +137,8 @@ namespace eval ::tcldb::sqlbuilder {
     set layout {}
     if {[dict get $opts -count]} {
       set select "COUNT(*)"
+    } elseif {[dict get $opts -one]} {
+      set select "1"
     } else {
       set select {}
       set fields [dict get $opts -cols]
@@ -170,6 +183,8 @@ namespace eval ::tcldb::sqlbuilder {
 
     set sql "SELECT $select FROM $table_name $alias$joins_sql$where_sql$group_by$order_by"
     append sql [limit_offset [dict get $opts -limit] [dict get $opts -offset] [dict get $opts -dialect]]
+
+    lassign [expand_lists $sql $params [dict get $opts -list] [dict get $opts -dialect]] sql params
 
     if {$debug} {
       ${log}::debug "SQL: $sql"
@@ -263,7 +278,7 @@ namespace eval ::tcldb::sqlbuilder {
 
     set n [dict get $ctx next]
     dict set ctx next [expr {$n + 1}]
-    set alias X$n
+    set alias [dict get $ctx prefix]$n
 
     dict set ctx joins $path [dict create \
       alias $alias \
@@ -330,6 +345,14 @@ namespace eval ::tcldb::sqlbuilder {
         continue
       }
 
+      # subqueries are kept as written (native SQL)
+      if {[regexp -nocase -start $i {\A\(\s*(select|with)\M} $expr]} {
+        set e [MatchParen $expr $i]
+        append out [string range $expr $i $e]
+        set i [expr {$e + 1}]
+        continue
+      }
+
       if {[string index $expr $i] eq "?"} {
         append out ":_p[incr pn]"
         incr i
@@ -354,5 +377,141 @@ namespace eval ::tcldb::sqlbuilder {
     }
 
     return $out
+  }
+}
+
+namespace eval ::tcldb::sqlbuilder {
+
+  # Index of the parenthesis closing the one at index i (quotes aware)
+  proc MatchParen {expr i} {
+    set depth 0
+    set n [string length $expr]
+    for {set j $i} {$j < $n} {incr j} {
+      set c [string index $expr $j]
+      if {$c eq "'" || $c eq "\""} {
+        set k [expr {$j + 1}]
+        while {$k < $n} {
+          if {[string index $expr $k] eq $c} {
+            if {[string index $expr $k+1] eq $c} { incr k 2; continue }
+            break
+          }
+          incr k
+        }
+        set j $k
+        continue
+      }
+      if {$c eq "("} {
+        incr depth
+      } elseif {$c eq ")"} {
+        incr depth -1
+        if {$depth == 0} {
+          return $j
+        }
+      }
+    }
+    return -code error -errorcode {TCLDB ARGS} "unbalanced parenthesis in \"$expr\""
+  }
+
+  # EXISTS / NOT EXISTS subquery on a relation.
+  #
+  # @param item {relation ?condition?}, the condition uses the fields (and
+  #             relations) of the related model
+  proc ExistsCond {ctxVar item negate params dialect} {
+    upvar 1 $ctxVar ctx
+    if {[llength $item] < 1 || [llength $item] > 2} {
+      return -code error -errorcode {TCLDB ARGS} \
+        "invalid exists \"$item\", expected {relation ?condition?}"
+    }
+    lassign $item name cond
+    if {[string first . $name] >= 0} {
+      return -code error -errorcode {TCLDB ARGS} \
+        "exists accepts a direct relation, got \"$name\" (use the condition for nested relations)"
+    }
+    set spec [Lookup ctx [list $name]]
+    if {$spec eq ""} {
+      return -code error -errorcode {TCLDB RELATION} "unknown relation \"$name\""
+    }
+
+    set k [dict get $ctx sub]
+    dict set ctx sub [incr k]
+    set salias "[dict get $ctx alias]E$k"
+    set local [::tcldb::util::ident [dict get $spec local] column 0]
+    set remote [::tcldb::util::ident [dict get $spec remote] column 0]
+
+    set extra {}
+    if {[dict exists $spec resolver]} {
+      lappend extra -resolver [dict get $spec resolver]
+    } elseif {[dict exists $spec relations]} {
+      lappend extra -relations [dict get $spec relations]
+    }
+
+    set sub [query [dict get $spec table] [dict get $spec columns] {*}$extra \
+      -one -alias $salias -prefix ${salias}_ -where $cond -params $params \
+      -native "$salias.$remote = [dict get $ctx alias].$local" -dialect $dialect]
+
+    return "[expr {$negate ? {NOT EXISTS} : {EXISTS}}] ([dict get $sub sql])"
+  }
+
+  # Expand list parameters: `IN (:ids)` with ids {1 2 3} becomes
+  # `IN (:ids__1, :ids__2, :ids__3)`. An empty list becomes an empty
+  # subquery, so `IN` is false and `NOT IN` is true.
+  #
+  # @return {sql params}
+  proc expand_lists {sql params names {dialect sqlite3}} {
+    if {[llength $names] == 0} {
+      return [list $sql $params]
+    }
+    foreach name $names {
+      ::tcldb::util::ident $name "list parameter" 0
+      if {![dict exists $params $name]} {
+        return -code error -errorcode {TCLDB ARGS} "list parameter \"$name\" not found in params"
+      }
+    }
+
+    switch -- $dialect {
+      mysql   { set empty "SELECT NULL FROM DUAL WHERE 1 = 0" }
+      default { set empty "SELECT NULL WHERE 1 = 0" }
+    }
+
+    set out ""
+    set i 0
+    set n [string length $sql]
+    while {$i < $n} {
+      if {[regexp -start $i -indices {\A'(?:[^']|'')*'} $sql m]
+          || [regexp -start $i -indices {\A"[^"]*"} $sql m]
+          || [regexp -start $i -indices {\A::[A-Za-z_][A-Za-z0-9_]*} $sql m]} {
+        append out [string range $sql {*}$m]
+        set i [expr {[lindex $m 1] + 1}]
+        continue
+      }
+      if {[regexp -start $i -indices {\A:([A-Za-z_][A-Za-z0-9_]*)} $sql m g]} {
+        set name [string range $sql {*}$g]
+        if {$name in $names} {
+          set values [dict get $params $name]
+          if {[llength $values] == 0} {
+            append out $empty
+          } else {
+            set j 0
+            append out [join [lmap v $values { string cat ":${name}__" [incr j] }] {, }]
+          }
+        } else {
+          append out [string range $sql {*}$m]
+        }
+        set i [expr {[lindex $m 1] + 1}]
+        continue
+      }
+      append out [string index $sql $i]
+      incr i
+    }
+
+    foreach name $names {
+      set values [dict get $params $name]
+      dict unset params $name
+      set j 0
+      foreach v $values {
+        dict set params ${name}__[incr j] $v
+      }
+    }
+    list $out $params
   }
 }

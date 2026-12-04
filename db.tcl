@@ -132,8 +132,9 @@ oo::define ::tcldb::db::DataSource {
   }
 
   method Do {sql arglist mode} {
-    lassign [my ParseArgs $arglist] pos opts
+    lassign [my ParseArgs $arglist {-list {}}] pos opts
     set params [lindex $pos 0]
+    lassign [::tcldb::sqlbuilder::expand_lists $sql $params [dict get $opts -list] [my driver]] sql params
     set conn [my Acquire $opts]
     try {
       return [my Run $conn $sql $params $mode]
@@ -144,8 +145,11 @@ oo::define ::tcldb::db::DataSource {
 
   # Execute a statement
   #
+  # All the SQL methods accept `-list {name ...}`: params holding lists,
+  # expanded in `IN (:name)` (see ::tcldb::sqlbuilder::expand_lists)
+  #
   # @param sql    SQL with :named params
-  # @param args   ?params? ?-transaction conn?
+  # @param args   ?params? ?-list names? ?-transaction conn?
   # @return affected rows
   method exec {sql args} {
     my Do $sql $args rowcount
@@ -334,6 +338,80 @@ oo::define ::tcldb::db::DataSource {
     }
   }
 
+  # Insert several rows with multi-row INSERT statements, in a transaction
+  # (all rows or none).
+  #
+  # <code>
+  # $ds insert_many person {{name_ Ana age_ 30} {name_ Bob}}
+  # </code>
+  #
+  # The columns are the union of the keys of all rows; a row without a
+  # column gets NULL.
+  #
+  # @param rows list of dicts column -> value
+  # @param args ?-batch n? rows per statement (default: as many as fit in
+  #             999 parameters) ?-transaction conn?
+  # @return number of inserted rows
+  method insert_many {table rows args} {
+    lassign [my ParseArgs $args {-batch 0} 0] _ opts
+    ::tcldb::util::ident $table table
+
+    set columns {}
+    foreach row $rows {
+      if {[llength $row] % 2 != 0} {
+        return -code error -errorcode {TCLDB ARGS} "insert_many: row is not a dict: \"$row\""
+      }
+      foreach k [dict keys $row] {
+        if {$k ni $columns} {
+          ::tcldb::util::ident $k column 0
+          lappend columns $k
+        }
+      }
+    }
+    if {[llength $rows] == 0} {
+      return 0
+    }
+    if {[llength $columns] == 0} {
+      return -code error -errorcode {TCLDB ARGS} "insert_many: rows have no columns"
+    }
+
+    set batch [::tcldb::util::int [dict get $opts -batch] -batch]
+    if {$batch <= 0} {
+      # sqlite (before 3.32) limits a statement to 999 parameters
+      set batch [expr {max(1, 999 / [llength $columns])}]
+    }
+
+    set head "INSERT INTO $table ([join $columns {, }]) VALUES "
+    set txopts [list -transaction [dict get $opts -transaction]]
+    my run_tx [list [namespace which my] InsertBatches $head $columns $rows $batch] {*}$txopts
+  }
+
+  method InsertBatches {head columns rows batch conn} {
+    set total 0
+    for {set start 0} {$start < [llength $rows]} {incr start $batch} {
+      set chunk [lrange $rows $start [expr {$start + $batch - 1}]]
+      set tuples {}
+      set params [dict create]
+      set r 0
+      foreach row $chunk {
+        incr r
+        set names {}
+        set c 0
+        foreach col $columns {
+          set name "r${r}_c[incr c]"
+          lappend names :$name
+          # a parameter missing from the dict is bound as NULL by tdbc
+          if {[dict exists $row $col]} {
+            dict set params $name [dict get $row $col]
+          }
+        }
+        lappend tuples "([join $names {, }])"
+      }
+      incr total [my Run $conn "$head[join $tuples {, }]" $params rowcount]
+    }
+    return $total
+  }
+
   # Update a row
   #
   # @param table  table name
@@ -452,13 +530,14 @@ oo::define ::tcldb::db::DataSource {
   # @param cond SQL condition with :named params
   # @param args ?params? ?-orderby ...? ?-limit n? ?-offset n? ?-transaction conn?
   method where {table cols cond args} {
-    lassign [my ParseArgs $args {-orderby {} -order-by {} -limit -1 -offset -1}] pos opts
+    lassign [my ParseArgs $args {-orderby {} -order-by {} -limit -1 -offset -1 -list {}}] pos opts
     ::tcldb::util::ident $table table
     set orderby [concat [dict get $opts -orderby] [dict get $opts -order-by]]
     set sql "SELECT [my Cols $cols] FROM $table WHERE $cond[my OrderBy $orderby]"
     append sql [::tcldb::sqlbuilder::limit_offset \
       [dict get $opts -limit] [dict get $opts -offset] [my driver]]
-    my select $sql [lindex $pos 0] -transaction [dict get $opts -transaction]
+    my select $sql [lindex $pos 0] -transaction [dict get $opts -transaction] \
+      -list [dict get $opts -list]
   }
 
   method where_first {table cols cond args} {

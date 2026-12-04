@@ -49,9 +49,9 @@ namespace eval ::tcldb::record {
   # Options accepted by the query methods (find, find_all, count, exists, get)
   variable QueryOpts {
     -where {} -params {} -replacements {} -orderby {} -groupby {}
-    -limit -1 -offset -1 -cols {} -fetch {} -transaction {}
+    -limit -1 -offset -1 -cols {} -fetch {} -list {} -transaction {}
   }
-  variable QueryMulti {-join -native}
+  variable QueryMulti {-join -native -exists -not_exists}
 
   # Configure a class as a model. Must be called inside the class definition.
   proc DBRecord {cfg} {
@@ -66,7 +66,7 @@ namespace eval ::tcldb::record {
     uplevel 1 {superclass ::tcldb::record::DBModel}
 
     # static methods
-    foreach action {get find_by_key find find_all count exists} {
+    foreach action {get find_by_key find find_all count exists insert_many} {
       uplevel 1 [list self method $action {args} \
         "::tcldb::record::Dispatch \[self\] $action {*}\$args"]
     }
@@ -352,7 +352,8 @@ oo::define ::tcldb::record::Domain {
       columns [$target columns] \
       local $local \
       remote $remote \
-      domain $target
+      domain $target \
+      resolver [list $target resolve]
   }
 
   # Resolver used by the sql builder: path is a list of relation names
@@ -545,6 +546,43 @@ oo::define ::tcldb::record::Domain {
 
   method find_by_key {cls id args} {
     my get $cls $id {*}$args
+  }
+
+  # Insert several entities with multi-row INSERTs, in a transaction.
+  # Empty fields are written as NULL. Generated keys are not set on the
+  # entities.
+  #
+  # <code>
+  # Person insert_many [list [Person new name Ana] [Person new name Bob]]
+  # Person insert_many {{name Ana} {name Bob}}   ;# dicts field -> value
+  # </code>
+  #
+  # @param items entities of this model or dicts field -> value
+  # @param args  ?-batch n? ?-transaction conn?
+  # @return number of inserted rows
+  method insert_many {cls items args} {
+    set rows {}
+    foreach item $items {
+      if {[info object isa object $item] && [info object isa typeof $item $Cls]} {
+        lappend rows [my Values $item]
+        continue
+      }
+      if {[llength $item] % 2 != 0} {
+        return -code error -errorcode {TCLDB ARGS} \
+          "insert_many: expected an instance of $Cls or a dict, got \"$item\""
+      }
+      set row [dict create]
+      dict for {field value} $item {
+        if {![dict exists $Columns $field]} {
+          return -code error -errorcode {TCLDB FIELD} "unknown field \"$field\" of $Cls"
+        }
+        if {$value ne ""} {
+          dict set row [my column $field] $value
+        }
+      }
+      lappend rows $row
+    }
+    [my ds] insert_many $Table $rows {*}$args
   }
 
   # ---------------------------------------------------------------- persistence

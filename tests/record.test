@@ -394,6 +394,84 @@ test rel_fetch_unknown {} -setup {setup; seed} -cleanup teardown -body {
   errcode { ::app::Person find_all -fetch nope }
 } -result {TCLDB RELATION}
 
+
+# --------------------------------------------------- in / exists / subqueries
+
+test record_list_param {} -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::app::Person find_all {name IN (:names)} {names {carl ana zed}} -list names -orderby name]] \
+    [pnames [::app::Person find_all {name NOT IN (:names)} {names {carl ana}} -list names -orderby name]] \
+    [::app::Person count {id IN (:ids)} {ids {}} -list ids] \
+    [::app::Person count {id NOT IN (:ids)} {ids {}} -list ids]
+} -result {{ana carl} {bob dave} 0 4}
+
+test record_list_param_with_relation {} -setup {setup; seed} -cleanup teardown -body {
+  pnames [::app::Person find_all {company.name IN (:c)} {c {Globex Other}} -list c]
+} -result carl
+
+test record_exists_has_one {} -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::app::Person find_all -exists profile]] \
+    [pnames [::app::Person find_all -not_exists profile -orderby name]] \
+    [pnames [::app::Person find_all -exists {profile {bio LIKE :b}} -params {b nope%}]]
+} -result {ana {bob carl dave} {}}
+
+test record_exists_belongs_to_with_condition {} -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::app::Person find_all -exists {company {name = :c}} -params {c Acme} -orderby name]] \
+    [pnames [::app::Person find_all -not_exists company]] \
+    [pnames [::app::Person find_all {name <> :n} {n bob} -exists {company {country.code = :cc}} -params {cc BR}]]
+} -result {{ana bob} dave ana}
+
+test record_exists_in_count_and_exists {} -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [::app::Person count -exists {company {country.code IN (:cc)}} -params {cc {BR US}} -list cc] \
+    [::app::Person exists -exists {profile {bio = :b}} -params {b {ana bio}}] \
+    [::app::Company count -exists country]
+} -result {3 1 2}
+
+test record_exists_with_fetch {} -setup {setup; seed} -cleanup teardown -body {
+  set p [::app::Person find -exists profile -fetch {company profile}]
+  list [$p prop name] [[$p related company] prop name] [[$p related profile] prop bio]
+} -result {ana Acme {ana bio}}
+
+test record_subquery_in_where_is_native {} -setup {setup; seed} -cleanup teardown -body {
+  # inside the subquery "name_" and "bio_" are profile columns, not Person fields
+  pnames [::app::Person find_all {id IN (SELECT person_id_ FROM profile WHERE bio_ = :b) AND name = :n} \
+    {b {ana bio} n ana}]
+} -result ana
+
+test record_native_where {} -setup {setup; seed} -cleanup teardown -body {
+  pnames [::app::Person find_all -native {X0.company_id_ IS NOT NULL} -native {X0.name_ <> :n} \
+    -params {n bob} -orderby name]
+} -result {ana carl}
+
+# ---------------------------------------------------------------- insert_many
+
+test record_insert_many_entities {} -setup setup -cleanup teardown -body {
+  set n [::app::Person insert_many [list [::app::Person new name ana] [::app::Person new name bob]]]
+  list $n [pnames [::app::Person find_all -orderby name]]
+} -result {2 {ana bob}}
+
+test record_insert_many_dicts {} -setup {setup; seed} -cleanup teardown -body {
+  set acme [::app::Company find {name = :n} {n Acme}]
+  ::app::Person insert_many [list {name eve} [list name fred company_id [$acme prop id]]]
+  list [::app::Person count {company.name = :c} {c Acme}] \
+    [$::tcldb::ds select_one {SELECT company_id_ IS NULL FROM person WHERE name_ = 'eve'}]
+} -result {3 1}
+
+test record_insert_many_is_atomic {} -setup setup -cleanup teardown -body {
+  # name_ is NOT NULL: the second item fails, nothing is inserted
+  list [catch {::app::Person insert_many {{name ana} {id 50}}}] [::app::Person count]
+} -result {1 0}
+
+test record_insert_many_errors {} -setup setup -cleanup teardown -body {
+  list \
+    [::app::Person insert_many {}] \
+    [errcode { ::app::Person insert_many {{nope 1}} }] \
+    [errcode { ::app::Person insert_many [list [::app::Company new name x]] }]
+} -result {0 {TCLDB FIELD} {TCLDB ARGS}}
+
 # ------------------------------------------------------------- transactions
 
 test record_with_transaction_commit {} -setup setup -cleanup teardown -body {

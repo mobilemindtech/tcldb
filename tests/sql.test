@@ -193,5 +193,95 @@ test sql_limit_offset_proc {} -body {
   list [::tcldb::sqlbuilder::limit_offset -1 -1] [::tcldb::sqlbuilder::limit_offset 3 -1]
 } -result {{} { LIMIT 3}}
 
+
+# ------------------------------------------------------------------ subqueries
+
+test sql_subquery_kept_as_written {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {id IN (SELECT person_id_ FROM profile WHERE name = 'x') AND name = :n}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ IN (SELECT person_id_ FROM profile WHERE name = 'x') AND X0.name_ = :n}
+
+test sql_subquery_exists_and_nested_parens {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {EXISTS ( select 1 FROM t WHERE (t.a = ')') AND t.id = X0.id_ ) OR id = 1}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE EXISTS ( select 1 FROM t WHERE (t.a = ')') AND t.id = X0.id_ ) OR X0.id_ = 1}
+
+test sql_subquery_with_cte {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {id IN (WITH c AS (SELECT 1 AS id) SELECT id FROM c)}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ IN (WITH c AS (SELECT 1 AS id) SELECT id FROM c)}
+
+test sql_plain_parens_still_translated {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {(id = 1 OR (name = :n))}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE (X0.id_ = 1 OR (X0.name_ = :n))}
+
+test sql_subquery_unbalanced {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -where {id IN (SELECT 1} }
+} -result {TCLDB ARGS}
+
+# ---------------------------------------------------------------- list params
+
+test sql_list_expanded {} -body {
+  ::tcldb::sqlbuilder::query test $cols -where {id IN (:ids) AND name = :n} \
+    -params {ids {1 2 3} n x} -list ids
+} -result {sql {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ IN (:ids__1, :ids__2, :ids__3) AND X0.name_ = :n} params {n x ids__1 1 ids__2 2 ids__3 3} layout {{{} {id name}}}}
+
+test sql_list_values_with_spaces {} -body {
+  dict get [::tcldb::sqlbuilder::query test $cols -where {name IN (:names)} \
+    -params {names {{Ana Maria} Bob}} -list names] params
+} -result {names__1 {Ana Maria} names__2 Bob}
+
+test sql_list_empty_sqlite {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {id NOT IN (:ids)} -params {ids {}} -list ids
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ NOT IN (SELECT NULL WHERE 1 = 0)}
+
+test sql_list_empty_mysql {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {id IN (:ids)} -params {ids {}} -list ids -dialect mysql
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ IN (SELECT NULL FROM DUAL WHERE 1 = 0)}
+
+test sql_list_in_native {} -body {
+  ::tcldb::sqlbuilder::build test $cols -native {X0.id_ IN (:ids)} -params {ids {7 8}} -list ids
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ IN (:ids__1, :ids__2)}
+
+test sql_list_not_in_string_literal {} -body {
+  ::tcldb::sqlbuilder::expand_lists {SELECT ':ids' WHERE a IN (:ids) AND b = :idsx} {ids {1} idsx 2} ids
+} -result {{SELECT ':ids' WHERE a IN (:ids__1) AND b = :idsx} {idsx 2 ids__1 1}}
+
+test sql_list_missing_param {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -where {id IN (:ids)} -list ids }
+} -result {TCLDB ARGS}
+
+# -------------------------------------------------------------------- exists
+
+test sql_exists_relation {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists company
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 WHERE EXISTS (SELECT 1 FROM company X0E1 WHERE X0E1.id_ = X0.company_id_)}
+
+test sql_exists_with_condition {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists {company {name LIKE :c}}
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 WHERE EXISTS (SELECT 1 FROM company X0E1 WHERE (X0E1.name_ LIKE :c) AND (X0E1.id_ = X0.company_id_))}
+
+test sql_exists_condition_with_nested_relation {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists {company {country.code = :c}}
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 WHERE EXISTS (SELECT 1 FROM company X0E1 LEFT JOIN country X0E1_1 ON X0E1_1.id_ = X0E1.country_id_ WHERE (X0E1_1.code_ = :c) AND (X0E1.id_ = X0.company_id_))}
+
+test sql_not_exists_with_where {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -where {name = :n} -not_exists company
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 WHERE (X0.name_ = :n) AND (NOT EXISTS (SELECT 1 FROM company X0E1 WHERE X0E1.id_ = X0.company_id_))}
+
+test sql_exists_twice {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists company -not_exists {company {name = 'x'}}
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 WHERE (EXISTS (SELECT 1 FROM company X0E1 WHERE X0E1.id_ = X0.company_id_)) AND (NOT EXISTS (SELECT 1 FROM company X0E2 WHERE (X0E2.name_ = 'x') AND (X0E2.id_ = X0.company_id_)))}
+
+test sql_exists_with_list_param {} -body {
+  ::tcldb::sqlbuilder::query person $pcols -relations $rels \
+    -exists {company {id IN (:ids)}} -params {ids {1 2}} -list ids
+} -result {sql {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 WHERE EXISTS (SELECT 1 FROM company X0E1 WHERE (X0E1.id_ IN (:ids__1, :ids__2)) AND (X0E1.id_ = X0.company_id_))} params {ids__1 1 ids__2 2} layout {{{} {id name company_id}}}}
+
+test sql_exists_errors {} -body {
+  list \
+    [errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists nope }] \
+    [errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists company.country }] \
+    [errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists {company {id = ?}} }] \
+    [errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -exists {company {x} y} }]
+} -result {{TCLDB RELATION} {TCLDB ARGS} {TCLDB ARGS} {TCLDB ARGS}}
+
 cleanup_dbs
 cleanupTests

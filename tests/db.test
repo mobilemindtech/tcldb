@@ -393,6 +393,139 @@ test tx_exec_with_tx_compat {} -setup {
   $ds destroy
 } -result a
 
+
+# ---------------------------------------------------------------- list params
+
+test ds_list_param_select {} -setup {
+  set ds [setup_ds]
+} -body {
+  foreach n {a b c d} { $ds insert person [list name_ $n] }
+  list \
+    [$ds select {SELECT name_ FROM person WHERE name_ IN (:names) ORDER BY name_} {names {d b}} -list names] \
+    [$ds select {SELECT name_ FROM person WHERE name_ NOT IN (:names) ORDER BY name_} {names {d b}} -list names] \
+    [$ds select_one {SELECT COUNT(*) FROM person WHERE id_ IN (:ids)} {ids {1 2 3}} -list ids]
+} -cleanup {
+  $ds destroy
+} -result {{b d} {a c} 3}
+
+test ds_list_param_empty {} -setup {
+  set ds [setup_ds]
+} -body {
+  foreach n {a b} { $ds insert person [list name_ $n] }
+  list \
+    [$ds select_one {SELECT COUNT(*) FROM person WHERE id_ IN (:ids)} {ids {}} -list ids] \
+    [$ds select_one {SELECT COUNT(*) FROM person WHERE id_ NOT IN (:ids)} {ids {}} -list ids]
+} -cleanup {
+  $ds destroy
+} -result {0 2}
+
+test ds_list_param_exec_and_where {} -setup {
+  set ds [setup_ds]
+} -body {
+  foreach n {a b c} { $ds insert person [list name_ $n] }
+  set n [$ds exec {DELETE FROM person WHERE name_ IN (:names)} {names {a c}} -list names]
+  list $n [$ds where person {name_} {id_ IN (:ids)} {ids {1 2 3}} -list ids]
+} -cleanup {
+  $ds destroy
+} -result {2 b}
+
+test ds_list_param_is_bound {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds insert person {name_ {x') OR 1=1 --}}
+  $ds insert person {name_ y}
+  $ds select {SELECT name_ FROM person WHERE name_ IN (:names)} [list names [list "x') OR 1=1 --"]] -list names
+} -cleanup {
+  $ds destroy
+} -result {{{x') OR 1=1 --}}}
+
+# ---------------------------------------------------------------- insert_many
+
+test ds_insert_many {} -setup {
+  set ds [setup_ds]
+} -body {
+  set n [$ds insert_many person {{name_ a age_ 1} {name_ b age_ 2} {name_ {c d} age_ 3}}]
+  list $n [$ds raw_sql {SELECT id_, name_, age_ FROM person ORDER BY id_}]
+} -cleanup {
+  $ds destroy
+} -result {3 {{1 a 1} {2 b 2} {3 {c d} 3}}}
+
+test ds_insert_many_column_union_nulls {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds insert_many person {{name_ a} {age_ 5} {age_ 6 name_ c}}
+  $ds raw_sql {SELECT name_ IS NULL, name_, age_ IS NULL, age_ FROM person ORDER BY id_}
+} -cleanup {
+  $ds destroy
+} -result {{0 a 1 {}} {1 {} 0 5} {0 c 0 6}}
+
+test ds_insert_many_batches {} -setup {
+  set ds [setup_ds]
+} -body {
+  set ::stmts 0
+  oo::objdefine $ds {
+    method Run {conn sql params mode} {
+      if {[string match INSERT* $sql]} { incr ::stmts }
+      next $conn $sql $params $mode
+    }
+  }
+  set rows {}
+  for {set i 1} {$i <= 5} {incr i} { lappend rows [list name_ n$i] }
+  list [$ds insert_many person $rows -batch 2] $::stmts [$ds count person]
+} -cleanup {
+  $ds destroy
+} -result {5 3 5}
+
+test ds_insert_many_default_batch_parameter_limit {} -setup {
+  set ds [setup_ds]
+} -body {
+  set rows {}
+  for {set i 1} {$i <= 1500} {incr i} { lappend rows [list name_ n$i age_ $i] }
+  list [$ds insert_many person $rows] [$ds count person] \
+    [$ds select_one {SELECT SUM(age_) FROM person}]
+} -cleanup {
+  $ds destroy
+} -result {1500 1500 1125750}
+
+test ds_insert_many_is_atomic {} -setup {
+  set ds [new_ds]
+  $ds exec {CREATE TABLE t (id_ integer primary key, name_ text NOT NULL)}
+} -body {
+  set rows {}
+  for {set i 1} {$i <= 5} {incr i} { lappend rows [list name_ n$i] }
+  lappend rows {id_ 99}
+  list [catch {$ds insert_many t $rows -batch 2}] [$ds count t] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {1 0 0}
+
+test ds_insert_many_joins_transaction {} -setup {
+  set ds [setup_ds]
+} -body {
+  catch {
+    $ds with_transaction {
+      $ds insert_many person {{name_ a} {name_ b}}
+      error boom
+    }
+  }
+  $ds count person
+} -cleanup {
+  $ds destroy
+} -result 0
+
+test ds_insert_many_empty_and_errors {} -setup {
+  set ds [setup_ds]
+} -body {
+  list \
+    [$ds insert_many person {}] \
+    [errcode { $ds insert_many person {{name_}} }] \
+    [errcode { $ds insert_many person {{{bad col} 1}} }] \
+    [errcode { $ds insert_many person {{} {}} }] \
+    [errcode { $ds insert_many person {{name_ a}} -batch x }]
+} -cleanup {
+  $ds destroy
+} -result {0 {TCLDB ARGS} {TCLDB IDENT} {TCLDB ARGS} {TCLDB ARGS}}
+
 test tcldb_init {} -body {
   set f [tmpdb]
   lappend ::tmpdb_files $f
