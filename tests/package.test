@@ -1,0 +1,32 @@
+#!/usr/bin/env tclsh
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+test package_version_matches_pkgindex {} -body {
+  list [package present tcldb] $::tcldb::version
+} -result {0.2 0.2}
+
+test package_loads_in_clean_interp {} -body {
+  set i [interp create]
+  try {
+    $i eval [list set dir $::root]
+    $i eval [list source [file join $::root pkgIndex.tcl]]
+    $i eval {package require tcldb}
+  } finally {
+    interp delete $i
+  }
+} -result 0.2
+
+test package_does_not_pollute_global_namespace {} -body {
+  set i [interp create]
+  try {
+    $i eval [list set dir $::root]
+    $i eval [list source [file join $::root pkgIndex.tcl]]
+    $i eval {package require tcldb}
+    $i eval {list [info commands ::DataSource] [info commands ::DBRecord] [info exists ::dir]}
+  } finally {
+    interp delete $i
+  }
+} -result {{} {} 1}
+
+cleanup_dbs
+cleanupTests

@@ -1,0 +1,407 @@
+#!/usr/bin/env tclsh
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+proc setup_ds {args} {
+  set ds [new_ds {*}$args]
+  $ds exec {CREATE TABLE person (id_ integer primary key autoincrement, name_ text, age_ int)}
+  return $ds
+}
+
+proc names {ds} {
+  lmap r [$ds raw_sql {SELECT name_ FROM person ORDER BY id_}] { lindex $r 0 }
+}
+
+test ds_exec_returns_rowcount {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds exec {INSERT INTO person (name_) VALUES ('a')}
+  $ds exec {INSERT INTO person (name_) VALUES ('b')}
+  $ds exec {UPDATE person SET age_ = 1}
+} -cleanup {
+  $ds destroy
+} -result 2
+
+test ds_raw_sql_returns_rows {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds exec {INSERT INTO person (name_, age_) VALUES (:n, :a)} {n Ana a 30}
+  $ds exec {INSERT INTO person (name_, age_) VALUES (:n, :a)} {n {Bob Lee} a 40}
+  $ds raw_sql {SELECT name_, age_ FROM person ORDER BY id_}
+} -cleanup {
+  $ds destroy
+} -result {{Ana 30} {{Bob Lee} 40}}
+
+test ds_params_are_bound_not_interpolated {} -setup {
+  set ds [setup_ds]
+} -body {
+  set evil {x'); DROP TABLE person; --}
+  $ds exec {INSERT INTO person (name_) VALUES (:n)} [dict create n $evil]
+  list [$ds raw_sql_first {SELECT name_ FROM person WHERE name_ = :n} [dict create n $evil]] \
+    [$ds count person]
+} -cleanup {
+  $ds destroy
+} -result {{{x'); DROP TABLE person; --}} 1}
+
+test ds_raw_sql_first_empty {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds raw_sql_first {SELECT * FROM person}
+} -cleanup {
+  $ds destroy
+} -result {}
+
+test ds_select_one {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds insert person {name_ a}
+  $ds insert person {name_ b}
+  $ds select_one {SELECT name_ FROM person WHERE name_ = :n} {n b}
+} -cleanup {
+  $ds destroy
+} -result b
+
+test ds_select_dicts {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds insert person {name_ a age_ 3}
+  $ds select_dicts {SELECT name_, age_ FROM person}
+} -cleanup {
+  $ds destroy
+} -result {{name_ a age_ 3}}
+
+test ds_insert_returns_id {} -setup {
+  set ds [setup_ds]
+} -body {
+  list [$ds insert person {name_ a}] [$ds insert person {name_ b age_ 2}]
+} -cleanup {
+  $ds destroy
+} -result {1 2}
+
+test ds_insert_last_id_uses_same_connection {} -setup {
+  set ds [setup_ds pool_size 3]
+} -body {
+  # hold connections so the pool has several open ones
+  set c1 [$ds open]
+  $ds exec {INSERT INTO person (name_) VALUES ('x')} {} -transaction $c1
+  set id [$ds insert person {name_ y}]
+  $ds close $c1
+  set id
+} -cleanup {
+  $ds destroy
+} -result 2
+
+test ds_update {} -setup {
+  set ds [setup_ds]
+} -body {
+  set id [$ds insert person {name_ a age_ 1}]
+  set n [$ds update person [list id_ $id] {id_ 99 name_ b age_ 2}]
+  list $n [$ds first person {id_ name_ age_} [list id_ $id]]
+} -cleanup {
+  $ds destroy
+} -result {1 {1 b 2}}
+
+test ds_update_key_column_named_like_param {} -setup {
+  set ds [setup_ds]
+} -body {
+  set id [$ds insert person {name_ a}]
+  $ds update person [list name_ a] {name_ a age_ 5}
+  $ds first person {age_} [list id_ $id]
+} -cleanup {
+  $ds destroy
+} -result 5
+
+test ds_update_null_empty {} -setup {
+  set ds [setup_ds]
+} -body {
+  set id [$ds insert person {name_ a age_ 1}]
+  $ds update person [list id_ $id] {age_ {}} -null_empty 1
+  set a [$ds raw_sql_first {SELECT age_ IS NULL FROM person}]
+  $ds update person [list id_ $id] {age_ {}}
+  list $a [$ds raw_sql_first {SELECT age_ IS NULL, typeof(age_) FROM person}]
+} -cleanup {
+  $ds destroy
+} -result {1 {0 text}}
+
+test ds_delete_and_count {} -setup {
+  set ds [setup_ds]
+} -body {
+  set id [$ds insert person {name_ a}]
+  $ds insert person {name_ b}
+  set c1 [$ds count person [list id_ $id]]
+  set d [$ds delete person [list id_ $id]]
+  list $c1 $d [$ds count person [list id_ $id]] [$ds count person]
+} -cleanup {
+  $ds destroy
+} -result {1 1 0 1}
+
+test ds_first {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds insert person {name_ a age_ 1}
+  list [$ds first person {} {name_ a}] [$ds first person {name_} {name_ zzz}]
+} -cleanup {
+  $ds destroy
+} -result {{1 a 1} {}}
+
+test ds_all_order_limit_offset {} -setup {
+  set ds [setup_ds]
+} -body {
+  foreach n {c a d b} { $ds insert person [list name_ $n] }
+  list \
+    [$ds all person {name_} -orderby {name_ desc}] \
+    [$ds all person {name_} -orderby name_ -limit 2 -offset 1] \
+    [$ds all person {name_} -order-by name_ -offset 3]
+} -cleanup {
+  $ds destroy
+} -result {{d c b a} {b c} d}
+
+test ds_where {} -setup {
+  set ds [setup_ds]
+} -body {
+  foreach {n a} {a 10 b 20 c 30 d 40} { $ds insert person [list name_ $n age_ $a] }
+  list \
+    [$ds where person {name_} {age_ > :min} {min 15} -orderby {age_ desc} -limit 2] \
+    [$ds where_first person {name_} {age_ > :min} {min 15} -orderby age_] \
+    [$ds where_first person {name_} {age_ > 100}]
+} -cleanup {
+  $ds destroy
+} -result {{d c} b {}}
+
+test ds_identifier_validation {} -setup {
+  set ds [setup_ds]
+} -body {
+  list \
+    [errcode { $ds insert {person; DROP TABLE person} {name_ a} }] \
+    [errcode { $ds insert person {{name_) VALUES (1); --} a} }] \
+    [errcode { $ds all person {*} }] \
+    [errcode { $ds all person {name_} -limit {1; x} }]
+} -cleanup {
+  $ds destroy
+} -result {{TCLDB IDENT} {TCLDB IDENT} {TCLDB IDENT} {TCLDB ARGS}}
+
+test ds_unknown_option {} -setup {
+  set ds [setup_ds]
+} -body {
+  errcode { $ds exec {SELECT 1} {} -nope 1 }
+} -cleanup {
+  $ds destroy
+} -result {TCLDB ARGS}
+
+test ds_connections_released_after_operations {} -setup {
+  set ds [setup_ds pool_size 1]
+} -body {
+  for {set i 0} {$i < 20} {incr i} {
+    $ds insert person [list name_ n$i]
+    $ds raw_sql {SELECT * FROM person}
+    $ds count person
+  }
+  list [$ds count person] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {20 0}
+
+test ds_connection_released_after_error {} -setup {
+  set ds [setup_ds pool_size 1]
+} -body {
+  catch {$ds exec {SELECT * FROM nope}}
+  catch {$ds raw_sql {INVALID SQL}}
+  list [[$ds pool] busy_count] [$ds count person]
+} -cleanup {
+  $ds destroy
+} -result {0 0}
+
+test ds_open_close {} -setup {
+  set ds [setup_ds pool_size 1]
+} -body {
+  set c [$ds open]
+  $ds insert person {name_ a} -transaction $c
+  # still held after the operation
+  set busy [[$ds pool] busy_count]
+  $ds close $c
+  list $busy [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {1 0}
+
+# ------------------------------------------------------------- transactions
+
+test tx_commit {} -setup {
+  set ds [setup_ds]
+} -body {
+  set r [$ds transaction {{conn} {
+    $::ds insert person {name_ a}
+    $::ds insert person {name_ b}
+    return done
+  }}]
+  list $r [names $ds] [$ds in_transaction] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {done {a b} 0 0}
+
+test tx_rollback_on_error {} -setup {
+  set ds [setup_ds]
+} -body {
+  set r [catch {
+    $ds transaction {{conn} {
+      $::ds insert person {name_ a}
+      error boom
+    }}
+  } msg]
+  list $r $msg [names $ds] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {1 boom {} 0}
+
+test tx_operations_use_transaction_connection_values {} -setup {
+  set ds [setup_ds pool_size 2]
+  set ::inside {}
+  set ::busy {}
+} -body {
+  catch {
+    $ds transaction {{conn} {
+      $::ds insert person {name_ a}
+      set ::inside [$::ds count person]
+      set ::busy [[$::ds pool] busy_count]
+      error rollback
+    }}
+  }
+  list $::inside $::busy [$ds count person]
+} -cleanup {
+  $ds destroy
+} -result {1 1 0}
+
+test tx_nested_joins_outer {} -setup {
+  set ds [setup_ds pool_size 2]
+} -body {
+  catch {
+    $ds transaction {{conn} {
+      $::ds insert person {name_ a}
+      $::ds transaction {{inner} {
+        set ::same [expr {$inner eq [$::ds current_transaction]}]
+        $::ds insert person {name_ b}
+      }}
+      error rollback-all
+    }}
+  }
+  list $::same [names $ds] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {1 {} 0}
+
+test tx_new_transaction_is_independent {} -setup {
+  set ds [setup_ds pool_size 2]
+} -body {
+  catch {
+    $ds transaction {{conn} {
+      $::ds transaction {{inner} {
+        $::ds insert person {name_ independent}
+      }} -new 1
+      $::ds insert person {name_ rolled-back}
+      error boom
+    }}
+  }
+  list [names $ds] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {independent 0}
+
+test tx_new_transaction_needs_free_connection {} -setup {
+  set ds [setup_ds pool_size 1]
+} -body {
+  catch {
+    $ds transaction {{conn} {
+      $::ds transaction {{inner} {}} -new 1
+    }}
+  } msg opts
+  list [dict get $opts -errorcode] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {{TCLDB POOL EXHAUSTED} 0}
+
+test tx_explicit_connection {} -setup {
+  set ds [setup_ds]
+} -body {
+  set c [$ds open]
+  $ds transaction {{conn} {
+    $::ds insert person {name_ a}
+  }} -transaction $c
+  set busy [[$ds pool] busy_count]
+  $ds close $c
+  list [names $ds] $busy [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {a 1 0}
+
+test tx_with_transaction_caller_scope {} -setup {
+  set ds [setup_ds]
+} -body {
+  proc work {ds} {
+    set name local-var
+    $ds with_transaction conn {
+      $ds insert person [list name_ $name]
+      set seen [expr {$conn ne ""}]
+    }
+    list $seen [names $ds]
+  }
+  work $ds
+} -cleanup {
+  $ds destroy
+} -result {1 local-var}
+
+test tx_with_transaction_rollback {} -setup {
+  set ds [setup_ds]
+} -body {
+  proc work {ds} {
+    catch {
+      $ds with_transaction {
+        $ds insert person {name_ a}
+        error boom
+      }
+    } msg
+    list $msg [names $ds]
+  }
+  work $ds
+} -cleanup {
+  $ds destroy
+} -result {boom {}}
+
+test tx_with_new_transaction {} -setup {
+  set ds [setup_ds pool_size 2]
+} -body {
+  proc work {ds} {
+    catch {
+      $ds with_transaction {
+        $ds with_new_transaction {
+          $ds insert person {name_ kept}
+        }
+        error boom
+      }
+    }
+    names $ds
+  }
+  work $ds
+} -cleanup {
+  $ds destroy
+} -result kept
+
+test tx_exec_with_tx_compat {} -setup {
+  set ds [setup_ds]
+} -body {
+  $ds exec_with_tx {{conn} { $::ds insert person {name_ a} }}
+  names $ds
+} -cleanup {
+  $ds destroy
+} -result a
+
+test tcldb_init {} -body {
+  set f [tmpdb]
+  lappend ::tmpdb_files $f
+  set ds [tcldb::init driver sqlite3 connection_args [list $f]]
+  list [expr {$ds eq $::tcldb::ds}] [$ds driver]
+} -cleanup {
+  $::tcldb::ds destroy
+  set ::tcldb::ds {}
+} -result {1 sqlite3}
+
+cleanup_dbs
+cleanupTests

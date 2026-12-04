@@ -1,0 +1,197 @@
+#!/usr/bin/env tclsh
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+set cols { id {id_ int key} name {name_ string} }
+
+set rels {
+  company {
+    table company
+    columns { id {id_ int key} name {name_ string} country_id {country_id_ int} }
+    local company_id_
+    remote id_
+    relations {
+      country {
+        table country
+        columns { id {id_ int key} code {code_ string} }
+        local country_id_
+        remote id_
+      }
+    }
+  }
+}
+
+set pcols { id {id_ int key} name {name_ string} company_id {company_id_ int} }
+
+test sql_build_simple {} -body {
+  ::tcldb::sqlbuilder::build test $cols
+} -result {SELECT X0.id_, X0.name_ FROM test X0}
+
+test sql_build_count {} -body {
+  ::tcldb::sqlbuilder::build test $cols -count
+} -result {SELECT COUNT(*) FROM test X0}
+
+test sql_build_limit_offset {} -body {
+  ::tcldb::sqlbuilder::build test $cols -limit 10 -offset 5
+} -result {SELECT X0.id_, X0.name_ FROM test X0 LIMIT 10 OFFSET 5}
+
+test sql_build_group_by_order_by {} -body {
+  ::tcldb::sqlbuilder::build test $cols -groupby {name id} -orderby {id asc name desc}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 GROUP BY X0.name_, X0.id_ ORDER BY X0.id_ ASC, X0.name_ DESC}
+
+test sql_build_where {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {name = :name AND id = :id}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.name_ = :name AND X0.id_ = :id}
+
+test sql_order_default_direction {} -body {
+  ::tcldb::sqlbuilder::build test $cols -orderby {name, id desc}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 ORDER BY X0.name_ ASC, X0.id_ DESC}
+
+test sql_order_unknown_raw_identifier {} -body {
+  ::tcldb::sqlbuilder::build test $cols -orderby {Y.other}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 ORDER BY Y.other ASC}
+
+test sql_order_injection_rejected {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -orderby {{id; DROP TABLE x}} }
+} -result {TCLDB IDENT}
+
+test sql_where_every_occurrence {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {name = :a OR name = :b OR (id > 1 AND id < 9)}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.name_ = :a OR X0.name_ = :b OR (X0.id_ > 1 AND X0.id_ < 9)}
+
+test sql_where_without_spaces {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {(name=:name)}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE (X0.name_=:name)}
+
+test sql_where_keeps_literals_params_functions {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {name = 'name id' AND lower(name) = :name AND "id" = 1}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.name_ = 'name id' AND lower(X0.name_) = :name AND "id" = 1}
+
+test sql_where_escaped_quote {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {name = 'it''s id'}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.name_ = 'it''s id'}
+
+test sql_replacements_become_params {} -body {
+  ::tcldb::sqlbuilder::query test $cols -where {name = ? AND id = ?} -replacements {{O'Brien} 3}
+} -result {sql {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.name_ = :_p1 AND X0.id_ = :_p2} params {_p1 O'Brien _p2 3} layout {{{} {id name}}}}
+
+test sql_replacements_count_mismatch {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -where {name = ?} }
+} -result {TCLDB ARGS}
+
+test sql_params_returned {} -body {
+  dict get [::tcldb::sqlbuilder::query test $cols -where {name = :n} -params {n x}] params
+} -result {n x}
+
+test sql_native_and_where {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {id = 1 OR id = 2} -native {X0.name_ IS NOT NULL}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE (X0.id_ = 1 OR X0.id_ = 2) AND (X0.name_ IS NOT NULL)}
+
+test sql_native_only {} -body {
+  ::tcldb::sqlbuilder::build test $cols -native {X0.id_ > 1} -native {X0.id_ < 5}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE (X0.id_ > 1) AND (X0.id_ < 5)}
+
+test sql_cols {} -body {
+  ::tcldb::sqlbuilder::build test $cols -cols {name}
+} -result {SELECT X0.name_ FROM test X0}
+
+test sql_cols_unknown {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -cols {nope} }
+} -result {TCLDB FIELD}
+
+test sql_alias {} -body {
+  ::tcldb::sqlbuilder::build test $cols -alias T -where {id = 1}
+} -result {SELECT T.id_, T.name_ FROM test T WHERE T.id_ = 1}
+
+test sql_raw_join {} -body {
+  ::tcldb::sqlbuilder::build test $cols -join {INNER JOIN other O ON O.test_id = X0.id_} -where {O.flag = 1}
+} -result {SELECT X0.id_, X0.name_ FROM test X0 INNER JOIN other O ON O.test_id = X0.id_ WHERE O.flag = 1}
+
+test sql_offset_without_limit_sqlite {} -body {
+  ::tcldb::sqlbuilder::build test $cols -offset 5
+} -result {SELECT X0.id_, X0.name_ FROM test X0 LIMIT -1 OFFSET 5}
+
+test sql_offset_without_limit_mysql {} -body {
+  ::tcldb::sqlbuilder::build test $cols -offset 5 -dialect mysql
+} -result {SELECT X0.id_, X0.name_ FROM test X0 LIMIT 18446744073709551615 OFFSET 5}
+
+test sql_offset_without_limit_postgres {} -body {
+  ::tcldb::sqlbuilder::build test $cols -offset 5 -dialect postgres
+} -result {SELECT X0.id_, X0.name_ FROM test X0 OFFSET 5}
+
+test sql_clause_order {} -body {
+  ::tcldb::sqlbuilder::build test $cols -where {id > 0} -orderby name -limit 2 -offset 1 -groupby name
+} -result {SELECT X0.id_, X0.name_ FROM test X0 WHERE X0.id_ > 0 GROUP BY X0.name_ ORDER BY X0.name_ ASC LIMIT 2 OFFSET 1}
+
+test sql_invalid_limit {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -limit {1; DROP TABLE x} }
+} -result {TCLDB ARGS}
+
+test sql_invalid_table {} -body {
+  errcode { ::tcldb::sqlbuilder::build {test; x} $cols }
+} -result {TCLDB IDENT}
+
+test sql_unknown_option {} -body {
+  errcode { ::tcldb::sqlbuilder::build test $cols -nope 1 }
+} -result {TCLDB ARGS}
+
+# ------------------------------------------------------------------ relations
+
+test sql_relation_in_where_adds_join {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -where {company.name = :n}
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 LEFT JOIN company X1 ON X1.id_ = X0.company_id_ WHERE X1.name_ = :n}
+
+test sql_relation_join_added_once {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels \
+    -where {company.name = :n OR company.id = 1} -orderby {company.name desc}
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 LEFT JOIN company X1 ON X1.id_ = X0.company_id_ WHERE X1.name_ = :n OR X1.id_ = 1 ORDER BY X1.name_ DESC}
+
+test sql_nested_relation {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -where {company.country.code = 'BR'}
+} -result {SELECT X0.id_, X0.name_, X0.company_id_ FROM person X0 LEFT JOIN company X1 ON X1.id_ = X0.company_id_ LEFT JOIN country X2 ON X2.id_ = X1.country_id_ WHERE X2.code_ = 'BR'}
+
+test sql_fetch_selects_related_columns {} -body {
+  dict get [::tcldb::sqlbuilder::query person $pcols -relations $rels -fetch company.country] sql
+} -result {SELECT X0.id_ AS X0_id_, X0.name_ AS X0_name_, X0.company_id_ AS X0_company_id_, X1.id_ AS X1_id_, X1.name_ AS X1_name_, X1.country_id_ AS X1_country_id_, X2.id_ AS X2_id_, X2.code_ AS X2_code_ FROM person X0 LEFT JOIN company X1 ON X1.id_ = X0.company_id_ LEFT JOIN country X2 ON X2.id_ = X1.country_id_}
+
+test sql_fetch_layout {} -body {
+  dict get [::tcldb::sqlbuilder::query person $pcols -relations $rels -fetch company.country] layout
+} -result {{{} {id name company_id}} {company {id name country_id}} {company.country {id code}}}
+
+test sql_fetch_reuses_where_join {} -body {
+  dict get [::tcldb::sqlbuilder::query person $pcols -relations $rels \
+    -where {company.name = :n} -fetch company] sql
+} -result {SELECT X0.id_ AS X0_id_, X0.name_ AS X0_name_, X0.company_id_ AS X0_company_id_, X1.id_ AS X1_id_, X1.name_ AS X1_name_, X1.country_id_ AS X1_country_id_ FROM person X0 LEFT JOIN company X1 ON X1.id_ = X0.company_id_ WHERE X1.name_ = :n}
+
+test sql_count_ignores_fetch {} -body {
+  ::tcldb::sqlbuilder::build person $pcols -relations $rels -count -fetch company -where {company.name = :n}
+} -result {SELECT COUNT(*) FROM person X0 LEFT JOIN company X1 ON X1.id_ = X0.company_id_ WHERE X1.name_ = :n}
+
+test sql_unknown_relation_field {} -body {
+  errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -where {company.nope = 1} }
+} -result {TCLDB FIELD}
+
+test sql_unknown_nested_relation {} -body {
+  errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -where {company.nope.x = 1} }
+} -result {TCLDB RELATION}
+
+test sql_unknown_fetch {} -body {
+  errcode { ::tcldb::sqlbuilder::build person $pcols -relations $rels -fetch nope }
+} -result {TCLDB RELATION}
+
+test sql_resolver {} -body {
+  proc myresolver {path} {
+    if {$path eq "owner"} {
+      return {table users columns {id {id_ int key}} local owner_id_ remote id_}
+    }
+    return ""
+  }
+  ::tcldb::sqlbuilder::build doc {id {id_ int key} owner_id {owner_id_ int}} \
+    -resolver myresolver -where {owner.id = 1}
+} -result {SELECT X0.id_, X0.owner_id_ FROM doc X0 LEFT JOIN users X1 ON X1.id_ = X0.owner_id_ WHERE X1.id_ = 1}
+
+test sql_limit_offset_proc {} -body {
+  list [::tcldb::sqlbuilder::limit_offset -1 -1] [::tcldb::sqlbuilder::limit_offset 3 -1]
+} -result {{} { LIMIT 3}}
+
+cleanup_dbs
+cleanupTests

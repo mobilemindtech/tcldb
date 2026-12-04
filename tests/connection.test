@@ -1,0 +1,117 @@
+#!/usr/bin/env tclsh
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+proc new_pool {args} {
+  set f [tmpdb]
+  lappend ::tmpdb_files $f
+  ::tcldb::ConnectionPool new driver sqlite3 connection_args [list $f] {*}$args
+}
+
+test pool_lazy_creation {} -setup {
+  set pool [new_pool pool_size 3]
+} -body {
+  set before [$pool size]
+  set c [$pool acquire]
+  list $before [$pool size] [$pool busy_count] [$pool max_size]
+} -cleanup {
+  $pool destroy
+} -result {0 1 1 3}
+
+test pool_reuses_released {} -setup {
+  set pool [new_pool pool_size 2]
+} -body {
+  set c1 [$pool acquire]
+  $pool release $c1
+  set c2 [$pool acquire]
+  list [expr {$c1 eq $c2}] [$pool size]
+} -cleanup {
+  $pool destroy
+} -result {1 1}
+
+test pool_exhausted {} -setup {
+  set pool [new_pool pool_size 2]
+} -body {
+  $pool acquire
+  $pool acquire
+  list [errcode { $pool acquire }] [$pool busy_count]
+} -cleanup {
+  $pool destroy
+} -result {{TCLDB POOL EXHAUSTED} 2}
+
+test pool_release_unknown {} -setup {
+  set pool [new_pool]
+} -body {
+  errcode { $pool release nope }
+} -cleanup {
+  $pool destroy
+} -result {TCLDB POOL}
+
+test pool_release_rolls_back_open_tx {} -setup {
+  set pool [new_pool pool_size 1]
+} -body {
+  set c [$pool acquire]
+  [$c handle] allrows {CREATE TABLE t (x int)}
+  $c begin
+  [$c handle] allrows {INSERT INTO t VALUES (1)}
+  $pool release $c
+  set c [$pool acquire]
+  list [$c in_transaction] [[$c handle] allrows -as lists {SELECT COUNT(*) FROM t}]
+} -cleanup {
+  $pool destroy
+} -result {0 0}
+
+test pool_close {} -setup {
+  set pool [new_pool]
+} -body {
+  set c [$pool acquire]
+  $pool close
+  list [$pool size] [info object isa object $c]
+} -cleanup {
+  $pool destroy
+} -result {0 0}
+
+test pool_driver_alias {} -setup {
+  set pool [new_pool driver sqlite]
+} -body {
+  $pool driver
+} -cleanup {
+  $pool destroy
+} -result sqlite3
+
+test pool_unknown_driver {} -body {
+  errcode { ::tcldb::ConnectionPool new driver nope }
+} -result {TCLDB DRIVER}
+
+test pool_unknown_option {} -body {
+  errcode { ::tcldb::ConnectionPool new nope 1 }
+} -result {TCLDB ARGS}
+
+test pool_invalid_size {} -body {
+  errcode { ::tcldb::ConnectionPool new pool_size 0 }
+} -result {TCLDB ARGS}
+
+test connection_refcount {} -setup {
+  set pool [new_pool]
+} -body {
+  set c [$pool acquire]
+  $c inc_refcount
+  $c inc_refcount
+  list [$c dec_refcount] [$c dec_refcount] [$c dec_refcount]
+} -cleanup {
+  $pool destroy
+} -result {1 0 0}
+
+test connection_double_begin {} -setup {
+  set pool [new_pool]
+} -body {
+  set c [$pool acquire]
+  $c begin
+  set r [errcode { $c begin }]
+  $c rollback
+  list $r [$c in_transaction]
+} -cleanup {
+  $pool destroy
+} -result {{TCLDB TX} 0}
+
+cleanup_dbs
+cleanupTests

@@ -1,0 +1,443 @@
+#!/usr/bin/env tclsh
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+namespace eval ::app {
+  namespace import ::tcldb::record::DBRecord
+
+  oo::class create Country {
+    DBRecord {
+      table_name country
+      fields {
+        id   {{id_ int key} {json ID int}}
+        code {{code_ string} {json CODE string}}
+      }
+    }
+  }
+
+  oo::class create Company {
+    DBRecord {
+      table_name company
+      fields {
+        id         {{id_ int key} {json ID int}}
+        name       {{name_ string} {json NAME string}}
+        country_id {{country_id_ int}}
+      }
+      belongs_to {
+        country {class Country fk country_id}
+      }
+    }
+  }
+
+  oo::class create Person {
+    DBRecord {
+      table_name person
+      fields {
+        id         {{id_ int key} {json ID int}}
+        name       {{name_ string} {json NAME string}}
+        company_id {{company_id_ int} {json COMPANY_ID int}}
+      }
+      belongs_to {
+        company {class Company fk company_id}
+      }
+      has_one {
+        profile {class Profile fk person_id}
+      }
+    }
+  }
+
+  oo::class create Profile {
+    DBRecord {
+      table_name profile
+      fields {
+        id        {{id_ int key}}
+        person_id {{person_id_ int}}
+        bio       {{bio_ string}}
+      }
+      belongs_to {
+        person {class Person fk person_id}
+      }
+    }
+  }
+
+  # subclass without its own DBRecord uses the parent model
+  oo::class create Employee {
+    superclass Person
+  }
+}
+
+proc setup {} {
+  set ::tcldb::ds [new_ds pool_size 2]
+  ::tcldb::migrations::run [file join [file dirname [info script]] migrations]
+}
+
+proc teardown {} {
+  $::tcldb::ds destroy
+  set ::tcldb::ds {}
+}
+
+# br/Acme <- ana (with profile), bob ; us/Globex <- carl ; dave without company
+proc seed {} {
+  set br [::app::Country new code BR]
+  $br save
+  set us [::app::Country new code US]
+  $us save
+  set acme [::app::Company new name Acme]
+  $acme related country $br
+  $acme save
+  set globex [::app::Company new name Globex country_id [$us prop id]]
+  $globex save
+  foreach {n c} [list ana $acme bob $acme carl $globex] {
+    set p [::app::Person new name $n]
+    $p related company $c
+    $p save
+  }
+  [::app::Person new name dave] save
+  set ana [::app::Person find {name = :n} {n ana}]
+  [::app::Profile new person_id [$ana prop id] bio {ana bio}] save
+}
+
+proc pnames {list} {
+  lmap p $list { $p prop name }
+}
+
+# ------------------------------------------------------------------ basics
+
+test record_save_inserts_and_sets_key {} -setup setup -cleanup teardown -body {
+  set person [::app::Person new]
+  $person prop name {Ricardo Bocchi}
+  $person save
+  set found [::app::Person find {name = :name} {name {Ricardo Bocchi}}]
+  list [$person prop id] [$found prop id] [$found prop name]
+} -result {1 1 {Ricardo Bocchi}}
+
+test record_new_with_props {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new name ana]
+  $p prop name
+} -result ana
+
+test record_unknown_prop {} -setup setup -cleanup teardown -body {
+  catch {::app::Person new nope 1} msg
+  set msg
+} -match glob -result {prop nope not allowed*}
+
+test record_get {} -setup setup -cleanup teardown -body {
+  [::app::Person new name ana] save
+  list [[::app::Person get 1] prop name] [::app::Person get 999] \
+    [[::app::Person find_by_key 1] prop name]
+} -result {ana {} ana}
+
+test record_save_updates_when_key_present {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new name ana]
+  $p save
+  $p prop name anna
+  $p save
+  list [::app::Person count] [[::app::Person get [$p prop id]] prop name]
+} -result {1 anna}
+
+test record_save_inserts_with_explicit_key {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new id 42 name ana]
+  $p save
+  list [::app::Person count] [[::app::Person get 42] prop name]
+} -result {1 ana}
+
+test record_update {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new name ana]
+  $p save
+  $p prop name bia
+  list [$p update] [[::app::Person get [$p prop id]] prop name]
+} -result {1 bia}
+
+test record_update_without_key {} -setup setup -cleanup teardown -body {
+  errcode { [::app::Person new name x] update }
+} -result {TCLDB MODEL}
+
+test record_delete {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new name ana]
+  $p save
+  list [$p delete] [::app::Person count] [errcode { [::app::Person new] delete }]
+} -result {1 0 {TCLDB MODEL}}
+
+test record_find_all_order_limit_offset {} -setup setup -cleanup teardown -body {
+  foreach n {c a d b} { [::app::Person new name $n] save }
+  list \
+    [pnames [::app::Person find_all -orderby {name desc}]] \
+    [pnames [::app::Person find_all -orderby name -limit 2 -offset 1]] \
+    [pnames [::app::Person find_all {name > :x} {x b} -orderby name]] \
+    [pnames [::app::Person find_all -where {name = ?} -replacements c]]
+} -result {{d c b a} {b c} {c d} c}
+
+test record_find_all_empty {} -setup setup -cleanup teardown -body {
+  ::app::Person find_all
+} -result {}
+
+test record_find_none {} -setup setup -cleanup teardown -body {
+  ::app::Person find {name = :n} {n nobody}
+} -result {}
+
+test record_count_exists {} -setup setup -cleanup teardown -body {
+  foreach n {a b c} { [::app::Person new name $n] save }
+  list [::app::Person count] [::app::Person count {name <> :n} {n a}] \
+    [::app::Person exists {name = :n} {n b}] [::app::Person exists {name = :n} {n z}]
+} -result {3 2 1 0}
+
+test record_find_cols {} -setup setup -cleanup teardown -body {
+  [::app::Person new name ana] save
+  set p [::app::Person find -cols {name}]
+  list [$p prop name] [$p prop id]
+} -result {ana {}}
+
+test record_subclass_uses_parent_model {} -setup setup -cleanup teardown -body {
+  set e [::app::Employee new name emp]
+  $e save
+  list [$e get_table_name] [[::app::Person get [$e prop id]] prop name]
+} -result {person emp}
+
+test record_unknown_query_option {} -setup setup -cleanup teardown -body {
+  errcode { ::app::Person find_all -nope 1 }
+} -result {TCLDB ARGS}
+
+test record_no_datasource {} -body {
+  errcode { ::app::Person count }
+} -result {TCLDB DATASOURCE}
+
+test record_not_a_model {} -body {
+  oo::class create ::Plain
+  errcode { ::tcldb::record::Lookup ::Plain }
+} -result {TCLDB MODEL}
+
+test record_invalid_config {} -body {
+  list \
+    [errcode { oo::class create ::Bad1 { DBRecord {table_name x fields {} } } }] \
+    [errcode { oo::class create ::Bad2 { DBRecord {table_name x nope 1 fields {id {{id_ int key}}}} } }] \
+    [errcode { oo::class create ::Bad3 { DBRecord {table_name {x;y} fields {id {{id_ int key}}}} } }] \
+    [errcode { oo::class create ::Bad4 { DBRecord {table_name x fields {id {{id_ int key}}} belongs_to {c {class C fk nope}}} } }]
+} -result {{TCLDB MODEL} {TCLDB ARGS} {TCLDB IDENT} {TCLDB MODEL}}
+
+# ---------------------------------------------------------------------- json
+
+test record_to_json {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new id 7 name ana]
+  list [$p to_json_data] [$p to_json_tpl]
+} -result {{ID 7 NAME ana COMPANY_ID {}} {ID int NAME string COMPANY_ID int}}
+
+test record_to_json_string {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new id 7 name {Ana "A"}]
+  $p to_json_string
+} -result {{"ID":7,"NAME":"Ana \"A\"","COMPANY_ID":null}}
+
+# ---------------------------------------------------------------- relations
+
+test rel_lazy_belongs_to {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  set before [$ana is_loaded company]
+  set company [$ana related company]
+  list $before [$company prop name] [$ana is_loaded company] \
+    [[$company related country] prop code]
+} -result {0 Acme 1 BR}
+
+test rel_lazy_belongs_to_null_fk {} -setup {setup; seed} -cleanup teardown -body {
+  set dave [::app::Person find {name = :n} {n dave}]
+  $dave related company
+} -result {}
+
+test rel_lazy_has_one {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  set bob [::app::Person find {name = :n} {n bob}]
+  list [[$ana related profile] prop bio] [$bob related profile] \
+    [[[$ana related profile] related person] prop name]
+} -result {{ana bio} {} ana}
+
+test rel_lazy_is_cached {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  set c1 [$ana related company]
+  set c2 [$ana related company]
+  set c3 [$ana related company -reload]
+  list [expr {$c1 eq $c2}] [expr {$c1 eq $c3}] [$c3 prop name]
+} -result {1 0 Acme}
+
+test rel_set_belongs_to_sets_fk {} -setup {setup; seed} -cleanup teardown -body {
+  set dave [::app::Person find {name = :n} {n dave}]
+  set globex [::app::Company find {name = :n} {n Globex}]
+  $dave related company $globex
+  $dave save
+  set again [::app::Person get [$dave prop id]]
+  list [expr {[$dave prop company_id] eq [$globex prop id]}] [[$again related company] prop name]
+} -result {1 Globex}
+
+test rel_unset_belongs_to {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  $ana related company {}
+  list [$ana prop company_id] [$ana related company]
+} -result {{} {}}
+
+test rel_unset_and_save_writes_null {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  $ana related company {}
+  $ana save
+  set again [::app::Person get [$ana prop id]]
+  list [$::tcldb::ds raw_sql_first {SELECT company_id_ IS NULL FROM person WHERE name_ = 'ana'}] \
+    [$again prop company_id] [$again related company]
+} -result {1 {} {}}
+
+test record_update_keeps_nulls {} -setup setup -cleanup teardown -body {
+  set p [::app::Person new name ana]
+  $p save
+  $p prop name anna
+  $p update
+  $::tcldb::ds raw_sql_first {SELECT company_id_ IS NULL FROM person}
+} -result 1
+
+test rel_set_has_one_sets_remote_fk {} -setup {setup; seed} -cleanup teardown -body {
+  set bob [::app::Person find {name = :n} {n bob}]
+  set prof [::app::Profile new bio {bob bio}]
+  $bob related profile $prof
+  $prof save
+  set again [::app::Person get [$bob prop id]]
+  [$again related profile] prop bio
+} -result {bob bio}
+
+test rel_set_wrong_class {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  errcode { $ana related company [::app::Country new] }
+} -result {TCLDB RELATION}
+
+test rel_unknown_relation {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {name = :n} {n ana}]
+  errcode { $ana related nope }
+} -result {TCLDB RELATION}
+
+test rel_where_on_relation {} -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::app::Person find_all {company.name = :c} {c Acme} -orderby name]] \
+    [pnames [::app::Person find_all {company.country.code = :c} {c US}]] \
+    [::app::Person count {company.name = :c} {c Acme}] \
+    [::app::Person exists {company.country.code = :c} {c XX}]
+} -result {{ana bob} carl 2 0}
+
+test rel_where_has_one {} -setup {setup; seed} -cleanup teardown -body {
+  list \
+    [pnames [::app::Person find_all {profile.bio LIKE :b} {b ana%}]] \
+    [pnames [::app::Person find_all {profile.id IS NULL} -orderby name]]
+} -result {ana {bob carl dave}}
+
+test rel_order_by_relation {} -setup {setup; seed} -cleanup teardown -body {
+  pnames [::app::Person find_all {company_id IS NOT NULL} -orderby {company.name desc name asc}]
+} -result {carl ana bob}
+
+test rel_fetch_eager_belongs_to {} -setup {setup; seed} -cleanup teardown -body {
+  set people [::app::Person find_all -fetch company -orderby name]
+  set out {}
+  foreach p $people {
+    set c [expr {[$p is_loaded company] ? [$p related company] : "not-loaded"}]
+    lappend out [$p prop name] [expr {$c eq "" ? "-" : [$c prop name]}]
+  }
+  set out
+} -result {ana Acme bob Acme carl Globex dave -}
+
+test rel_fetch_nested {} -setup {setup; seed} -cleanup teardown -body {
+  set carl [::app::Person find {name = :n} {n carl} -fetch company.country]
+  set company [$carl related company]
+  list [$carl is_loaded company] [$company is_loaded country] [[$company related country] prop code]
+} -result {1 1 US}
+
+test rel_fetch_has_one {} -setup {setup; seed} -cleanup teardown -body {
+  set out {}
+  foreach p [::app::Person find_all -fetch profile -orderby name] {
+    set prof [$p related profile]
+    lappend out [$p prop name] [$p is_loaded profile] [expr {$prof eq "" ? "-" : [$prof prop bio]}]
+  }
+  set out
+} -result {ana 1 {ana bio} bob 1 - carl 1 - dave 1 -}
+
+test rel_fetch_multiple_with_filter {} -setup {setup; seed} -cleanup teardown -body {
+  set ana [::app::Person find {company.country.code = :c AND profile.id IS NOT NULL} {c BR} \
+    -fetch {company.country profile}]
+  list [$ana prop name] [[[$ana related company] related country] prop code] \
+    [[$ana related profile] prop bio]
+} -result {ana BR {ana bio}}
+
+test rel_fetch_is_a_single_query {} -setup {setup; seed} -cleanup teardown -body {
+  # count queries: wrap the statement runner
+  set ::queries 0
+  oo::objdefine $::tcldb::ds {
+    method Run {conn sql params mode} {
+      incr ::queries
+      next $conn $sql $params $mode
+    }
+  }
+  foreach p [::app::Person find_all -fetch company.country] {
+    set c [$p related company]
+    if {$c ne ""} { $c related country }
+  }
+  set ::queries
+} -result 1
+
+test rel_lazy_does_one_query_per_entity {} -setup {setup; seed} -cleanup teardown -body {
+  set ::queries 0
+  oo::objdefine $::tcldb::ds {
+    method Run {conn sql params mode} {
+      incr ::queries
+      next $conn $sql $params $mode
+    }
+  }
+  foreach p [::app::Person find_all] { $p related company }
+  # 1 find_all + 3 people with company (dave has null fk: no query)
+  set ::queries
+} -result 4
+
+test rel_get_with_fetch {} -setup {setup; seed} -cleanup teardown -body {
+  set p [::app::Person get 1 -fetch company]
+  list [$p is_loaded company] [[$p related company] prop name]
+} -result {1 Acme}
+
+test rel_fetch_unknown {} -setup {setup; seed} -cleanup teardown -body {
+  errcode { ::app::Person find_all -fetch nope }
+} -result {TCLDB RELATION}
+
+# ------------------------------------------------------------- transactions
+
+test record_with_transaction_commit {} -setup setup -cleanup teardown -body {
+  proc work {} {
+    set name ana
+    ::app::Person with_transaction conn {
+      [::app::Person new name $name] save
+      [::app::Person new name bob] save
+    }
+    ::app::Person count
+  }
+  work
+} -result 2
+
+test record_with_transaction_rollback {} -setup setup -cleanup teardown -body {
+  catch {
+    ::app::Person with_transaction {
+      [::app::Person new name ana] save
+      error boom
+    }
+  } msg
+  list $msg [::app::Person count] [[$::tcldb::ds pool] busy_count]
+} -result {boom 0 0}
+
+test record_with_new_transaction {} -setup setup -cleanup teardown -body {
+  catch {
+    ::app::Person with_transaction {
+      ::app::Person with_new_transaction {
+        [::app::Person new name kept] save
+      }
+      [::app::Person new name lost] save
+      error boom
+    }
+  }
+  pnames [::app::Person find_all]
+} -result kept
+
+test record_explicit_transaction_option {} -setup setup -cleanup teardown -body {
+  set c [$::tcldb::ds open]
+  [::app::Person new name ana] save -transaction $c
+  set n [::app::Person count -transaction $c]
+  $::tcldb::ds close $c
+  list $n [[$::tcldb::ds pool] busy_count]
+} -result {1 0}
+
+cleanup_dbs
+cleanupTests

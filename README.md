@@ -1,0 +1,547 @@
+# tcldb
+
+A Tcl micro ORM built on [TDBC](https://core.tcl-lang.org/tdbc) and TclOO.
+
+- Connection pool with lazy connections
+- `DataSource` with SQL helpers, bound parameters and real transactions (nested, joined or independent)
+- Active-record models declared with a small DSL
+- Relations (`belongs_to`, `has_one`): filter and order by related fields with automatic `LEFT JOIN`s, eager load in a single query (`-fetch`), or lazy load on demand
+- SQL builder that maps logical field names to physical columns
+- SQL file migrations
+- JSON output for models
+
+Supported drivers: `sqlite3`, `mysql`, `postgres` (and `odbc` for plain SQL).
+
+## Contents
+
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [DataSource](#datasource)
+  - [Configuration](#configuration)
+  - [Running SQL](#running-sql)
+  - [CRUD helpers](#crud-helpers)
+  - [Transactions](#transactions)
+  - [Managing connections](#managing-connections)
+- [Models](#models)
+  - [Defining a model](#defining-a-model)
+  - [Creating, updating and deleting](#creating-updating-and-deleting)
+  - [Queries](#queries)
+  - [Relations](#relations)
+  - [Transactions in models](#transactions-in-models)
+  - [JSON](#json)
+- [SQL builder](#sql-builder)
+- [Migrations](#migrations)
+- [Errors](#errors)
+- [Notes and limitations](#notes-and-limitations)
+- [Tests](#tests)
+- [License](#license)
+
+## Installation
+
+Requirements:
+
+- Tcl 8.6 or 9.0
+- `tdbc` plus the driver you use (`tdbc::sqlite3`, `tdbc::mysql`, `tdbc::postgres`)
+- [tcllib](https://core.tcl-lang.org/tcllib) (`logger`, `json::write`)
+- [tcl-tools](https://github.com/mobilemindtech/tcl-tools) (provides `Props`, the base class of the models)
+
+### With make
+
+```sh
+git clone git@github.com:mobilemindtech/tcldb.git
+cd tcldb
+make check-deps      # check that the required packages are available
+make test            # run the test suite
+sudo make install    # install into the Tcl library directory
+```
+
+`make install` copies the package to `$(LIBDIR)/tcldb`. By default `LIBDIR` is the Tcl library directory reported by `tclsh` (`info library`, e.g. `/usr/share/tcl9.0`), which is on the default `auto_path`. You can change it:
+
+```sh
+make install LIBDIR=$HOME/.local/lib/tcl     # user install (add this dir to TCLLIBPATH)
+make install DESTDIR=/tmp/pkgroot            # staged install, for packaging
+make install TCLSH=tclsh8.6                  # install for another Tcl version
+sudo make uninstall
+make help                                    # show every target and variable
+```
+
+### Manually
+
+Clone the repository into a directory on your `auto_path`, or add that directory to it:
+
+```tcl
+lappend auto_path /path/to/libs   ;# the directory that contains tcldb/
+package require tcldb
+```
+
+## Quick start
+
+```tcl
+package require tcldb
+package require tdbc::sqlite3
+namespace import ::tcldb::record::DBRecord
+
+# default DataSource, used by models and migrations
+tcldb::init driver sqlite3 connection_args {app.db}
+
+$tcldb::ds exec {
+  CREATE TABLE IF NOT EXISTS person (
+    id_   integer primary key autoincrement,
+    name_ text not null
+  )
+}
+
+oo::class create Person {
+  DBRecord {
+    table_name person
+    fields {
+      id   {{id_ int key}  {json id int}}
+      name {{name_ string} {json name string}}
+    }
+  }
+}
+
+set p [Person new name Ana]
+$p save
+puts [$p prop id]                          ;# 1
+
+set found [Person find {name = :name} {name Ana}]
+puts [$found to_json_string]               ;# {"id":1,"name":"Ana"}
+```
+
+## DataSource
+
+### Configuration
+
+```tcl
+set ds [::tcldb::db::DataSource new \
+  driver          sqlite3 \
+  connection_args {app.db} \
+  pool_size       5 \
+  show_sql        false]
+```
+
+| Option            | Default     | Description |
+|-------------------|-------------|-------------|
+| `driver`          | `sqlite3`   | `sqlite3` (or `sqlite`), `mysql`, `postgres` (or `postgresql`), `odbc` |
+| `connection_args` | `db.sqlite` | Arguments for `tdbc::<driver>::connection new` |
+| `pool_size`       | `5`         | Maximum number of connections, created on demand |
+| `show_sql`        | `false`     | Log every statement (logger service `::tcldb::db`, level debug) |
+
+`tcldb::init ...` takes the same options. It creates the default DataSource and stores it in `::tcldb::ds`; models and migrations use that one unless told otherwise.
+
+Connection arguments for other drivers:
+
+```tcl
+tcldb::init driver mysql connection_args {-host localhost -user app -passwd secret -db app}
+tcldb::init driver postgres connection_args {-host localhost -user app -passwd secret -db app}
+```
+
+### Running SQL
+
+Parameters are always bound with TDBC `:name` placeholders and passed as a dict. Values are never concatenated into the SQL.
+
+```tcl
+$ds exec {INSERT INTO person (name_) VALUES (:name)} {name Ana}           ;# -> affected rows
+$ds select {SELECT id_, name_ FROM person WHERE name_ LIKE :n} {n A%}      ;# -> {{1 Ana} ...}
+$ds select_one {SELECT name_ FROM person WHERE id_ = :id} {id 1}           ;# -> {Ana} or ""
+$ds select_dicts {SELECT id_, name_ FROM person}                           ;# -> {{id_ 1 name_ Ana} ...}
+```
+
+| Method | Returns |
+|--------|---------|
+| `exec sql ?params? ?-transaction conn?` | number of affected rows |
+| `select sql ?params? ?-transaction conn?` (alias `raw_sql`) | list of rows, each row a list |
+| `select_one sql ?params? ?-transaction conn?` (alias `raw_sql_first`) | the first row, or `""` |
+| `select_dicts sql ?params? ?-transaction conn?` | list of dicts (NULL columns are left out) |
+
+`NULL` values come back as empty strings in list results.
+
+### CRUD helpers
+
+These helpers work on physical table and column names. Table, column and `ORDER BY` names are checked against a strict identifier pattern, so they cannot be used for SQL injection.
+
+```tcl
+set id [$ds insert person {name_ Ana}]                    ;# -> generated id
+$ds update person [list id_ $id] {name_ Anna}             ;# -> affected rows
+$ds update person [list id_ $id] {email_ {}} -null_empty 1 ;# empty values are written as NULL
+$ds delete person [list id_ $id]                          ;# -> affected rows
+$ds count person                                          ;# -> all rows
+$ds count person [list name_ Ana]                         ;# -> rows where name_ = 'Ana'
+$ds first person {id_ name_} [list id_ $id]               ;# -> first row by key, or ""
+$ds all person {id_ name_} -orderby {name_ desc} -limit 10 -offset 20
+$ds where person {name_} {id_ > :min} {min 10} -orderby name_ -limit 5
+$ds where_first person {name_} {id_ > :min} {min 10}
+```
+
+- `insert` reads the generated id on the same connection that ran the INSERT (`last_insert_rowid()`, `LAST_INSERT_ID()` or `lastval()`).
+- An empty column list (`{}`) selects `*`.
+- `OFFSET` without `-limit` works on every driver.
+
+### Transactions
+
+```tcl
+# script form: the body runs in the caller's scope
+$ds with_transaction conn {
+  $ds insert person {name_ Ana}
+  $ds insert person {name_ Bob}
+}                                   ;# commit, or rollback if the body raises an error
+
+# the connection variable is optional
+$ds with_transaction {
+  $ds exec {UPDATE person SET name_ = upper(name_)}
+}
+
+# lambda form (also available as exec_with_tx)
+$ds transaction {{conn} {
+  $::tcldb::ds insert person {name_ Carl}
+}}
+```
+
+While a transaction is open, every DataSource operation, including the ones made by models, runs on the transaction's connection automatically. You don't need to pass `-transaction`.
+
+- **Nested transactions join the outer one.** An error that is not caught rolls everything back.
+- **`with_new_transaction`** (or `-new 1`) opens an independent transaction on a different connection. It commits or rolls back on its own, whatever happens to the outer transaction:
+
+```tcl
+$ds with_transaction {
+  $ds with_new_transaction {
+    $ds insert audit {msg_ attempt}   ;# kept
+  }
+  $ds insert person {name_ Ana}       ;# rolled back
+  error "something failed"
+}
+```
+
+- `-transaction $conn` runs a transaction on a connection you hold yourself (see below).
+- `$ds in_transaction` returns whether a transaction is open, and `$ds current_transaction` returns its connection.
+
+Implicit transaction propagation assumes the usual Tcl model of one interpreter per thread. Coroutines that interleave inside one interpreter share the open transaction.
+
+### Managing connections
+
+```tcl
+set conn [$ds open]                         ;# take a connection out of the pool
+$ds insert person {name_ Ana} -transaction $conn
+$ds select {SELECT * FROM person} {} -transaction $conn
+$ds close $conn                             ;# give it back
+
+$ds close                                   ;# close every connection in the pool
+$ds destroy                                 ;# close the pool and destroy the DataSource
+```
+
+When all `pool_size` connections are busy, `acquire` raises the error `TCLDB POOL EXHAUSTED`. A connection that goes back to the pool with an open transaction is rolled back first.
+
+## Models
+
+### Defining a model
+
+Call `DBRecord` inside the class definition:
+
+```tcl
+namespace import ::tcldb::record::DBRecord
+
+oo::class create Person {
+  DBRecord {
+    table_name person
+    fields {
+      id         {{id_ int key}        {json ID int}}
+      name       {{name_ string}       {json NAME string}}
+      active     {{active_ bool}       {json ACTIVE bool}}
+      company_id {{company_id_ int}}
+    }
+    belongs_to {
+      company {class Company fk company_id}
+    }
+    has_one {
+      profile {class Profile fk person_id}
+    }
+  }
+}
+```
+
+Each field is `name {{column type ?key?} ?{json NAME type}?}`:
+
+- `name` is the logical name, used in Tcl and in queries.
+- `column` is the physical column. `key` marks the primary key; at most one field can have it.
+- The optional JSON definition sets the name and type used by `to_json*`. Fields without one are left out of the JSON.
+
+`DBRecord` options:
+
+| Option       | Description |
+|--------------|-------------|
+| `table_name` | Table name (required) |
+| `fields`     | Fields (required) |
+| `belongs_to` | Relations whose foreign key is in this table |
+| `has_one`    | Relations whose foreign key is in the related table |
+| `datasource` | DataSource object for this model (default `::tcldb::ds`) |
+
+Models extend `Props` from tcl-tools, so all of its methods are available: `prop`, `props`, `present`, `propdef`, `to_dict`, `from_dict` and so on. Only declared fields are accepted as props.
+
+A subclass that doesn't call `DBRecord` itself uses the model of its parent class.
+
+### Creating, updating and deleting
+
+```tcl
+set p [Person new name Ana active 1]   ;# initial props are optional
+$p prop name {Ana Maria}
+$p save          ;# insert when the key is empty (sets the generated id),
+                 ;# otherwise update; inserts if that key doesn't exist yet
+$p update        ;# update every field by key -> affected rows
+$p delete        ;# delete by key -> affected rows
+```
+
+`save` runs inside a transaction, joining the current one if there is one. `save`, `update` and `delete` accept `-transaction $conn`.
+
+### Queries
+
+```tcl
+Person get 1                                      ;# by key, or ""
+Person find_by_key 1                              ;# same as get
+Person find {name = :name} {name Ana}             ;# first match, or ""
+Person find_all                                   ;# every row
+Person find_all {active = :a} {a 1} -orderby {name desc} -limit 10 -offset 20
+Person find_all -where {name LIKE ?} -replacements {A%}
+Person count {active = :a} {a 1}
+Person exists {name = :name} {name Ana}           ;# 1 or 0
+```
+
+Arguments: `?where? ?params? ?options?`. The where clause uses **field names**, which are translated to columns: `name = :name` becomes `X0.name_ = :name`. String literals, `:params` and function names are left as they are.
+
+| Option | Description |
+|--------|-------------|
+| `-where expr` | Condition (same as the first positional argument) |
+| `-params dict` | Named parameters (same as the second positional argument) |
+| `-replacements list` | Values for `?` placeholders, which are bound as parameters |
+| `-orderby {f ?asc\|desc? ...}` | Ordering by fields or relation paths |
+| `-groupby {f ...}` | Grouping |
+| `-limit n` / `-offset n` | Pagination |
+| `-cols {f ...}` | Load only these fields |
+| `-fetch {rel rel.sub ...}` | Eager load relations |
+| `-join sql` | Raw join (repeatable) |
+| `-native sql` | Raw condition, combined with `AND` (repeatable) |
+| `-transaction conn` | Run on this connection |
+
+### Relations
+
+Only single-entity relations are supported: `belongs_to` and `has_one`. There are no collections (`has_many`).
+
+```tcl
+oo::class create Country {
+  DBRecord {
+    table_name country
+    fields {
+      id   {{id_ int key}}
+      code {{code_ string}}
+    }
+  }
+}
+
+oo::class create Company {
+  DBRecord {
+    table_name company
+    fields {
+      id         {{id_ int key}}
+      name       {{name_ string}}
+      country_id {{country_id_ int}}
+    }
+    belongs_to { country {class Country fk country_id} }
+  }
+}
+
+oo::class create Profile {
+  DBRecord {
+    table_name profile
+    fields {
+      id        {{id_ int key}}
+      person_id {{person_id_ int}}
+      bio       {{bio_ string}}
+    }
+    belongs_to { person {class Person fk person_id} }
+  }
+}
+```
+
+- `belongs_to name {class Cls fk field}`: `field` belongs to **this** model and references the key of `Cls`.
+- `has_one name {class Cls fk field}`: `field` belongs to `Cls` and references the key of this model.
+- A class name without `::` is looked up first in the model's namespace, then in the global namespace. Related classes can be defined in any order.
+
+**Filtering and ordering by related fields.** A `relation.field` path, nested to any depth, adds the needed `LEFT JOIN`s, each only once:
+
+```tcl
+Person find_all {company.name = :c} {c Acme}
+Person find_all {company.country.code = :c} {c BR} -orderby {company.name name desc}
+Person find_all {profile.id IS NULL}                ;# people without a profile
+Person count {company.country.code = :c} {c US}
+```
+
+**Eager loading.** `-fetch` selects the related columns in the same query, so there is no N+1. A nested path also loads its parents:
+
+```tcl
+foreach p [Person find_all -fetch {company.country profile}] {
+  set company [$p related company]                    ;# already loaded, no query
+  if {$company ne ""} {
+    puts "[$p prop name] - [$company prop name] / [[$company related country] prop code]"
+  }
+}
+Person get 1 -fetch company
+```
+
+**Lazy loading.** A relation is loaded the first time you access it and then cached:
+
+```tcl
+set p [Person get 1]
+$p related company            ;# runs one query; returns the entity or ""
+$p related company            ;# from the cache
+$p related company -reload    ;# query again
+$p is_loaded company          ;# 1 when it is in the cache
+$p clear_related              ;# drop the cache
+```
+
+**Assigning.** Setting a relation updates the foreign key:
+
+```tcl
+$p related company $acme      ;# belongs_to: sets $p's company_id to $acme's id
+$p related company {}         ;# clears company_id
+$p save
+
+$p related profile $profile   ;# has_one: sets $profile's person_id to $p's id
+$profile save
+```
+
+The related entity must be an instance of the declared class and, for `belongs_to`, must already be saved so that it has a key.
+
+### Transactions in models
+
+```tcl
+Person with_transaction {
+  [Person new name Ana] save
+  [Person new name Bob] save
+}
+
+Person with_transaction conn {
+  Person with_new_transaction {
+    [Log new msg attempt] save    ;# committed even if the outer block fails
+  }
+  error rollback
+}
+```
+
+They use the model's DataSource and behave like the DataSource methods of the same names.
+
+### JSON
+
+```tcl
+set p [Person new id 1 name Ana active 1]
+$p to_json          ;# {data {ID 1 NAME Ana ACTIVE 1} tpl {ID int NAME string ACTIVE bool}}
+$p to_json_data     ;# {ID 1 NAME Ana ACTIVE 1}
+$p to_json_tpl      ;# {ID int NAME string ACTIVE bool}
+$p to_json_string   ;# {"ID":1,"NAME":"Ana","ACTIVE":true}
+```
+
+How `to_json_string` writes each type:
+
+- `int`, `integer`, `long`, `float`, `double`, `number`, `numeric`: JSON numbers.
+- `bool`, `boolean`: `true` or `false`.
+- Anything else: strings.
+
+An empty number or boolean becomes `null`.
+
+## SQL builder
+
+The models use `::tcldb::sqlbuilder` internally, and you can call it directly:
+
+```tcl
+set cols {id {id_ int key} name {name_ string}}
+
+::tcldb::sqlbuilder::build person $cols -where {name = :n} -orderby {id desc} -limit 10
+# SELECT X0.id_, X0.name_ FROM person X0 WHERE X0.name_ = :n ORDER BY X0.id_ DESC LIMIT 10
+
+::tcldb::sqlbuilder::query person $cols -where {name = ? AND id > ?} -replacements {Ana 3}
+# sql {SELECT ... WHERE X0.name_ = :_p1 AND X0.id_ > :_p2} params {_p1 Ana _p2 3} layout {...}
+```
+
+It also accepts `-count`, `-groupby`, `-cols`, `-alias`, `-join`, `-native`, `-fetch` and `-dialect sqlite3|mysql|postgres`. Relations are described either with static specs (`-relations`) or with a resolver command (`-resolver`):
+
+```tcl
+set rels {
+  company {table company columns {id {id_ int key} name {name_ string}}
+           local company_id_ remote id_}
+}
+::tcldb::sqlbuilder::build person {id {id_ int key} company_id {company_id_ int}} \
+  -relations $rels -where {company.name = :c}
+# SELECT X0.id_, X0.company_id_ FROM person X0
+#   LEFT JOIN company X1 ON X1.id_ = X0.company_id_ WHERE X1.name_ = :c
+```
+
+## Migrations
+
+Put the SQL files in a directory and name each one `<number>[_description].sql`:
+
+```
+migrations/
+  001.sql
+  002_company.sql
+  003_profile.sql
+```
+
+```tcl
+tcldb::migrations::run ./migrations          ;# uses ::tcldb::ds; returns the versions applied
+tcldb::migrations::run ./migrations $ds      ;# another DataSource
+```
+
+- Applied versions are stored in the `tcldb_migrations` table, which is created automatically. Running again applies only the pending files.
+- Files are applied in numeric order. The version comes from the file name only.
+- Each file runs in a transaction along with its entry in `tcldb_migrations`. A file that fails is not marked as applied. DDL is transactional on SQLite and PostgreSQL, but not on MySQL.
+- Files are split into statements on `;`, ignoring `--` and `/* */` comments and quoted strings. Statements that contain `;` themselves, such as trigger bodies, are not supported.
+
+## Errors
+
+Errors raised by tcldb have an `-errorcode` that starts with `TCLDB`:
+
+| Error code | When |
+|------------|------|
+| `TCLDB ARGS` | Unknown option, missing value, wrong argument |
+| `TCLDB IDENT` | Invalid table, column or alias name |
+| `TCLDB DRIVER` | Unsupported driver |
+| `TCLDB POOL EXHAUSTED` | Every connection is busy |
+| `TCLDB POOL` | Connection doesn't belong to the pool |
+| `TCLDB TX` | Transaction misuse |
+| `TCLDB MODEL` | Invalid model definition, or update/delete without a key |
+| `TCLDB RELATION` | Unknown relation, related class not found, wrong entity type |
+| `TCLDB FIELD` | Unknown field |
+| `TCLDB DATASOURCE` | No DataSource configured |
+| `TCLDB MIGRATION` | Invalid or duplicated migration file name |
+
+```tcl
+try {
+  [Person new name Ana] update
+} trap {TCLDB MODEL} {msg} {
+  puts "cannot update: $msg"
+}
+```
+
+## Notes and limitations
+
+- **Empty means NULL in models.** NULL columns are loaded as `""`. Insert leaves empty fields out, so database defaults and autoincrement apply. Update writes empty fields as NULL.
+- **Entities are TclOO objects.** Call `destroy` on them when you no longer need them, for example after going through a large `find_all`.
+- **SQLite `:memory:`.** Every connection is a separate database, so use `pool_size 1`.
+- **Relations.** Only `belongs_to` and `has_one`; no collections.
+- **Logging.** Uses tcllib's `logger` with the services `::tcldb::db`, `::tcldb::sql`, `::tcldb::record`, `::tcldb::migrations` and `::tcldb::connection::pool`. For example, `logger::setlevel warn` silences debug output.
+
+## Tests
+
+```sh
+tclsh tests/all.tcl
+```
+
+The suite uses temporary SQLite databases and exits with a non-zero status when a test fails. To run a single file, or only the tests whose names match a pattern:
+
+```sh
+tclsh tests/record.test
+tclsh tests/all.tcl -match 'rel_*'
+```
+
+## License
+
+[Apache License 2.0](LICENSE)

@@ -1,0 +1,139 @@
+#!/usr/bin/env tclsh
+source [file join [file dirname [file normalize [info script]]] helpers.tcl]
+
+set ::mdir_counter 0
+
+# Create a migrations dir with files: dict name -> contents
+proc mdir {files} {
+  set d [file join [temporaryDirectory] tcldb_mig_[pid]_[incr ::mdir_counter]_v9]
+  file delete -force $d
+  file mkdir $d
+  dict for {name contents} $files {
+    set fd [open [file join $d $name] w]
+    puts $fd $contents
+    close $fd
+  }
+  lappend ::mdirs $d
+  return $d
+}
+
+proc tables {ds} {
+  lmap r [$ds raw_sql {SELECT name FROM sqlite_master WHERE type = 'table'
+                       AND name NOT LIKE 'sqlite_%' ORDER BY name}] { lindex $r 0 }
+}
+
+test mig_split_sql {} -body {
+  ::tcldb::migrations::split_sql {
+    -- comment; with semicolon
+    CREATE TABLE a (x text); /* block ; comment */
+    INSERT INTO a VALUES ('a;b'), ('it''s; ok');
+    INSERT INTO a VALUES ("q;q")
+  }
+} -result {{CREATE TABLE a (x text)} {INSERT INTO a VALUES ('a;b'), ('it''s; ok')} {INSERT INTO a VALUES ("q;q")}}
+
+test mig_split_sql_empty {} -body {
+  ::tcldb::migrations::split_sql "-- only comments\n\n ; ;"
+} -result {}
+
+test mig_files_ordered_by_number {} -body {
+  set d [mdir {10_c.sql {} 2_b.sql {} 001.sql {}}]
+  lmap {v f} [::tcldb::migrations::files $d] { list $v [file tail $f] }
+} -result {{1 001.sql} {2 2_b.sql} {10 10_c.sql}}
+
+test mig_version_ignores_digits_in_directory {} -body {
+  # the directory name ends with _v9: only the file name is used
+  set d [mdir {003_x.sql {}}]
+  dict keys [::tcldb::migrations::files $d]
+} -result 3
+
+test mig_files_duplicated_version {} -body {
+  set d [mdir {001_a.sql {} 1_b.sql {}}]
+  errcode { ::tcldb::migrations::files $d }
+} -result {TCLDB MIGRATION}
+
+test mig_files_invalid_name {} -body {
+  set d [mdir {abc.sql {}}]
+  errcode { ::tcldb::migrations::files $d }
+} -result {TCLDB MIGRATION}
+
+test mig_run_applies_in_order {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {
+    2_b.sql {INSERT INTO a (x) VALUES ('second');}
+    1_a.sql {CREATE TABLE a (x text); INSERT INTO a (x) VALUES ('first');}
+  }]
+  set applied [::tcldb::migrations::run $d $ds]
+  list $applied [$ds raw_sql {SELECT x FROM a ORDER BY rowid}] \
+    [::tcldb::migrations::list_migrations $ds]
+} -cleanup {
+  $ds destroy
+} -result {{1 2} {first second} {1 2}}
+
+test mig_run_is_idempotent {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {1_a.sql {CREATE TABLE a (x text);}}]
+  set r1 [::tcldb::migrations::run $d $ds]
+  set r2 [::tcldb::migrations::run $d $ds]
+  list $r1 $r2
+} -cleanup {
+  $ds destroy
+} -result {1 {}}
+
+test mig_run_only_pending {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {1_a.sql {CREATE TABLE a (x text);}}]
+  ::tcldb::migrations::run $d $ds
+  set f [open [file join $d 2_b.sql] w]
+  puts $f {CREATE TABLE b (y text);}
+  close $f
+  list [::tcldb::migrations::run $d $ds] [tables $ds]
+} -cleanup {
+  $ds destroy
+} -result {2 {a b tcldb_migrations}}
+
+test mig_failure_rolls_back_and_is_not_marked {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {
+    1_a.sql {CREATE TABLE a (x text);}
+    2_b.sql {CREATE TABLE b (y text); INSERT INTO nope VALUES (1);}
+  }]
+  catch {::tcldb::migrations::run $d $ds} msg
+  list [string match "migration 2 failed:*" $msg] [tables $ds] \
+    [::tcldb::migrations::list_migrations $ds] [[$ds pool] busy_count]
+} -cleanup {
+  $ds destroy
+} -result {1 {a tcldb_migrations} 1 0}
+
+test mig_default_datasource {} -setup {
+  set ::tcldb::ds [new_ds]
+} -body {
+  set d [mdir {1_a.sql {CREATE TABLE a (x text);}}]
+  ::tcldb::migrations::run $d
+} -cleanup {
+  $::tcldb::ds destroy
+  set ::tcldb::ds {}
+} -result 1
+
+test mig_no_datasource {} -body {
+  errcode { ::tcldb::migrations::run [mdir {}] }
+} -result {TCLDB DATASOURCE}
+
+test mig_compatible_with_old_table {} -setup {
+  set ds [new_ds]
+} -body {
+  # table created by tcldb 0.1
+  $ds exec {create table tcldb_migrations (id integer primary key AUTOINCREMENT, version varchar(10) not null)}
+  $ds exec {INSERT INTO tcldb_migrations (version) VALUES ('001')}
+  set d [mdir {001.sql {CREATE TABLE a (x text);} 002.sql {CREATE TABLE b (x text);}}]
+  ::tcldb::migrations::run $d $ds
+} -cleanup {
+  $ds destroy
+} -result 2
+
+foreach d [lappend ::mdirs] { file delete -force $d }
+cleanup_dbs
+cleanupTests
