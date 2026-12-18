@@ -132,6 +132,9 @@ set ds [::tcldb::db::DataSource new \
 | `connection_args` | `db.sqlite` | Arguments for `tdbc::<driver>::connection new` |
 | `pool_size`       | `5`         | Maximum number of connections, created on demand |
 | `show_sql`        | `false`     | Log every statement (logger service `::tcldb::db`, level debug) |
+| `busy_timeout`    | `5000`      | SQLite: milliseconds to wait for a lock held by another connection, before `database is locked` |
+| `sqlite_wal`      | `false`     | SQLite: `PRAGMA journal_mode = WAL` on each connection of a file database, so readers and the writer do not block each other (several threads or processes) |
+| `sqlite_immediate` | `false`   | SQLite: begin transactions with `BEGIN IMMEDIATE`, which takes the write lock at once and waits `busy_timeout` for it. Without it, a transaction that reads and then writes fails at once with `database is locked` when another connection wrote meanwhile. With it, `with_new_transaction` inside a transaction of the same thread waits for the outer one and fails |
 
 `tcldb::init ...` takes the same options. It creates the default DataSource and stores it in `::tcldb::ds`; models and migrations use that one unless told otherwise.
 

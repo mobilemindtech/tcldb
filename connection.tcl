@@ -31,13 +31,14 @@ if {![info object isa class ::tcldb::Connection]} {
 # A pooled connection: wraps the tdbc handle and keeps track of how many
 # operations are currently using it (refcount) and of the transaction state.
 oo::define ::tcldb::Connection {
-  variable Handle Id Driver ShowSql RefCount InTx
+  variable Handle Id Driver ShowSql RefCount InTx Immediate
 
   constructor {args} {
     set Handle  [dict get $args handle]
     set Id      [dict get $args id]
     set Driver  [dict get $args driver]
     set ShowSql [dict get $args show_sql]
+    set Immediate [dict getdef $args immediate 0]
     set RefCount 0
     set InTx 0
   }
@@ -69,7 +70,14 @@ oo::define ::tcldb::Connection {
     if {$InTx} {
       return -code error -errorcode {TCLDB TX} "connection $Id is already in a transaction"
     }
-    $Handle begintransaction
+    if {$Driver eq "sqlite3" && $Immediate} {
+      # IMMEDIATE takes the write lock now, waiting busy_timeout for it.
+      # A deferred transaction that reads and then writes fails at once
+      # with "database is locked" when another connection wrote meanwhile
+      $Handle allrows {BEGIN IMMEDIATE}
+    } else {
+      $Handle begintransaction
+    }
     set InTx 1
   }
 
@@ -108,7 +116,7 @@ if {![info object isa class ::tcldb::ConnectionPool]} {
 # Note: with sqlite `:memory:` every connection is a different database,
 # so use pool_size 1 in that case.
 oo::define ::tcldb::ConnectionPool {
-  variable Conns Busy MaxSize Driver ConnArgs ShowSql NextId Log
+  variable Conns Busy MaxSize Driver ConnArgs ShowSql NextId Log BusyTimeout Wal Immediate
 
   constructor {args} {
     set cfg [::tcldb::util::config $args {
@@ -116,7 +124,13 @@ oo::define ::tcldb::ConnectionPool {
       pool_size 5
       show_sql false
       connection_args {db.sqlite}
+      busy_timeout 5000
+      sqlite_wal false
+      sqlite_immediate false
     } ConnectionPool]
+    set Immediate [string is true -strict [dict get $cfg sqlite_immediate]]
+    set BusyTimeout [::tcldb::util::int [dict get $cfg busy_timeout] busy_timeout]
+    set Wal [string is true -strict [dict get $cfg sqlite_wal]]
 
     set Driver [::tcldb::normalize_driver [dict get $cfg driver]]
     set MaxSize [::tcldb::util::int [dict get $cfg pool_size] pool_size]
@@ -153,8 +167,18 @@ oo::define ::tcldb::ConnectionPool {
 
   method Create {} {
     set handle [tdbc::${Driver}::connection new {*}$ConnArgs]
+    if {$Driver eq "sqlite3"} {
+      # wait for a lock held by another connection (thread or process)
+      # instead of failing at once with "database is locked"
+      $handle configure -timeout $BusyTimeout
+      if {$Wal && [lindex $ConnArgs 0] ne ":memory:"} {
+        # readers do not block the writer, nor the writer the readers
+        $handle allrows {PRAGMA journal_mode = WAL}
+      }
+    }
     set conn [::tcldb::Connection new \
-      handle $handle id [incr NextId] driver $Driver show_sql $ShowSql]
+      handle $handle id [incr NextId] driver $Driver show_sql $ShowSql \
+      immediate $Immediate]
     lappend Conns $conn
     dict set Busy $conn 0
     ${Log}::debug "connection [$conn id] created, pool size: [llength $Conns]"

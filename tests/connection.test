@@ -113,5 +113,46 @@ test connection_double_begin {} -setup {
   $pool destroy
 } -result {{TCLDB TX} 0}
 
+test sqlite_busy_timeout_and_wal {WAL, and a writer waits busy_timeout for the lock of another} -setup {
+  set pool [new_pool pool_size 2 sqlite_wal true busy_timeout 300]
+} -body {
+  set ha [[$pool acquire] handle]
+  set hb [[$pool acquire] handle]
+  $ha allrows {create table t (x int)}
+  set mode [lindex [$hb allrows -as lists {PRAGMA journal_mode}] 0 0]
+  $ha allrows {begin immediate}
+  $ha allrows {insert into t values (1)}
+  set t0 [clock milliseconds]
+  set failed [catch {$hb allrows {insert into t values (2)}} err]
+  set waited [expr {[clock milliseconds] - $t0 >= 250}]
+  $ha allrows commit
+  $hb allrows {insert into t values (2)}
+  list $mode $failed [string match *locked* $err] $waited [lindex [$ha allrows -as lists {select count(*) from t}] 0 0]
+} -cleanup {
+  $pool destroy
+} -result {wal 1 1 1 2}
+
+test sqlite_immediate {begin takes the write lock} -setup {
+  set pool [new_pool pool_size 2 sqlite_wal true sqlite_immediate true busy_timeout 200]
+} -body {
+  set a [$pool acquire]
+  set b [$pool acquire]
+  [$a handle] allrows {create table t (x int)}
+  $a begin
+  [$a handle] allrows {insert into t values (1)}
+  $a commit
+  # with IMMEDIATE, b holds the write lock from begin: a cannot begin
+  $b begin
+  set n [lindex [[$b handle] allrows -as lists {select count(*) from t}] 0 0]
+  [$b handle] allrows {insert into t values (2)}
+  $b commit
+  $b begin
+  set r [catch {$a begin} err]
+  $b rollback
+  list $n [lindex [[$a handle] allrows -as lists {select count(*) from t}] 0 0] $r [string match *locked* $err]
+} -cleanup {
+  $pool destroy
+} -result {1 2 1 1}
+
 cleanup_dbs
 cleanupTests
