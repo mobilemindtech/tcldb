@@ -59,6 +59,72 @@ namespace eval ::app {
     }
   }
 
+  oo::class create Product {
+    DBRecord {
+      table_name product
+      fields {
+        id   {{id_ int key}}
+        name {{name_ string}}
+      }
+    }
+  }
+
+  oo::class create Order {
+    DBRecord {
+      table_name orders
+      fields {
+        id   {{id_ int key}}
+        code {{code_ string}}
+      }
+      has_many {
+        items {class OrderItem fk order_id}
+      }
+    }
+  }
+
+  oo::class create OrderItem {
+    DBRecord {
+      table_name order_item
+      fields {
+        id         {{id_ int key}}
+        order_id   {{order_id_ int}}
+        product_id {{product_id_ int}}
+        name       {{name_ string}}
+        qty        {{qty_ int}}
+      }
+      belongs_to {
+        order   {class Order fk order_id}
+        product {class Product fk product_id}
+      }
+    }
+  }
+
+  oo::class create Post {
+    DBRecord {
+      table_name post
+      fields {
+        id    {{id_ int key}}
+        title {{title_ string}}
+      }
+      many_to_many {
+        tags {class Tag through post_tag fk post_id other_fk tag_id}
+      }
+    }
+  }
+
+  oo::class create Tag {
+    DBRecord {
+      table_name tag
+      fields {
+        id   {{id_ int key}}
+        name {{name_ string}}
+      }
+      many_to_many {
+        posts {class Post through post_tag fk tag_id other_fk post_id}
+      }
+    }
+  }
+
   # subclass without its own DBRecord uses the parent model
   oo::class create Employee {
     superclass Person
@@ -516,6 +582,272 @@ test record_explicit_transaction_option {} -setup setup -cleanup teardown -body 
   $::tcldb::ds close $c
   list $n [[$::tcldb::ds pool] busy_count]
 } -result {1 0}
+
+# ---------------------------------------------------------------- collections
+
+# o1 <- {b-item(pen) a-item(ink) c-item} ; o2 <- {d-item(pen)} ; o3 without items
+proc seed_orders {} {
+  set pen [::app::Product new name pen]
+  $pen save
+  set ink [::app::Product new name ink]
+  $ink save
+  foreach code {o1 o2 o3} {
+    [::app::Order new code $code] save
+  }
+  foreach {o name p} [list 1 b-item [$pen prop id] 1 a-item [$ink prop id] 1 c-item {} \
+                        2 d-item [$pen prop id]] {
+    [::app::OrderItem new order_id $o name $name product_id $p qty 1] save
+  }
+}
+
+# posts p1 {tcl db} p2 {tcl} p3 {} ; tags tcl db web
+proc seed_posts {} {
+  foreach t {p1 p2 p3} { [::app::Post new title $t] save }
+  foreach n {tcl db web} { [::app::Tag new name $n] save }
+  $::tcldb::ds insert_many post_tag {{post_id 1 tag_id 2} {post_id 1 tag_id 1} {post_id 2 tag_id 1}}
+}
+
+# count the statements run by a script
+proc count_queries {script} {
+  set ::queries 0
+  oo::objdefine $::tcldb::ds {
+    method Run {conn sql params mode} {
+      incr ::queries
+      next $conn $sql $params $mode
+    }
+  }
+  uplevel 1 $script
+  oo::objdefine $::tcldb::ds { deletemethod Run }
+  return $::queries
+}
+
+proc names {list} {
+  lmap o $list { $o prop name }
+}
+
+test has_many_lazy {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set o1 [::app::Order find {code = :c} {c o1}]
+  set o3 [::app::Order find {code = :c} {c o3}]
+  set before [$o1 is_loaded items]
+  set items [$o1 related items]
+  list $before [names $items] [$o1 is_loaded items] [$o3 related items] \
+    [[::app::Order new code x] related items]
+} -result {0 {b-item a-item c-item} 1 {} {}}
+
+test has_many_new_entity {} -setup setup -cleanup teardown -body {
+  [::app::Order new code x] related items
+} -result {}
+
+test has_many_cached_reload_clear {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set o1 [::app::Order get 1]
+  set l1 [$o1 related items]
+  [::app::OrderItem new order_id 1 name z-item] save
+  set l2 [$o1 related items]
+  set l3 [$o1 related items -reload]
+  $o1 clear_related items
+  set loaded [$o1 is_loaded items]
+  list [expr {$l1 eq $l2}] [llength $l3] $loaded [llength [$o1 related items]]
+} -result {1 4 0 4}
+
+test has_many_orderby {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set o1 [::app::Order get 1]
+  set sorted [names [$o1 related items -orderby {name desc}]]
+  # -orderby is not cached
+  list $sorted [$o1 is_loaded items] [names [$o1 related items]]
+} -result {{c-item b-item a-item} 0 {b-item a-item c-item}}
+
+test has_many_related_errors {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set o1 [::app::Order get 1]
+  list [errcode { $o1 related items [::app::OrderItem new] }] \
+    [errcode { $o1 related items -nope 1 }]
+} -result {{TCLDB ARGS} {TCLDB ARGS}}
+
+test has_many_fetch {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set out {}
+  set n [count_queries {
+    foreach o [::app::Order find_all -fetch items -orderby code] {
+      lappend out [$o prop code] [$o is_loaded items] [names [$o related items]]
+    }
+  }]
+  list $n $out
+} -result {2 {o1 1 {b-item a-item c-item} o2 1 d-item o3 1 {}}}
+
+test has_many_fetch_limit_applies_to_parents {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set orders [::app::Order find_all -fetch items -orderby code -limit 2 -offset 1]
+  lmap o $orders { list [$o prop code] [llength [$o related items]] }
+} -result {{o2 1} {o3 0}}
+
+test has_many_fetch_nested_belongs_to {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set out {}
+  set n [count_queries {
+    set o1 [::app::Order get 1 -fetch {items items.product}]
+    foreach i [$o1 related items] {
+      set p [$i related product]
+      lappend out [$i prop name] [$i is_loaded product] [expr {$p eq "" ? "-" : [$p prop name]}]
+    }
+  }]
+  list $n $out
+} -result {2 {b-item 1 pen a-item 1 ink c-item 1 -}}
+
+test has_many_fetch_under_belongs_to {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set n [count_queries {
+    set items [::app::OrderItem find_all {name IN (:n)} {n {a-item d-item}} -list n \
+      -fetch order.items -orderby name]
+    set out [lmap i $items { list [$i prop name] [names [[$i related order] related items]] }]
+  }]
+  list $n $out
+} -result {2 {{a-item {b-item a-item c-item}} {d-item d-item}}}
+
+test has_many_find_with_fetch_and_transaction {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set c [$::tcldb::ds open]
+  [::app::OrderItem new order_id 2 name e-item] save -transaction $c
+  set o2 [::app::Order find {code = :c} {c o2} -fetch items -transaction $c]
+  set r [names [$o2 related items]]
+  $::tcldb::ds close $c
+  list $r [[$::tcldb::ds pool] busy_count]
+} -result {{d-item e-item} 0}
+
+test has_many_in_conditions {} -setup {setup; seed_orders} -cleanup teardown -body {
+  list \
+    [lmap o [::app::Order find_all -exists {items {name = :n}} -params {n d-item}] { $o prop code }] \
+    [lmap o [::app::Order find_all -not_exists items] { $o prop code }] \
+    [lmap o [::app::Order find_all -exists {items {product.name = :p}} -params {p ink}] { $o prop code }]
+} -result {o2 o3 o1}
+
+test has_many_related_with_fetch {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set o1 [::app::Order get 1]
+  set items [$o1 related items -fetch product]
+  list [$o1 is_loaded items] [lmap i $items { $i is_loaded product }] \
+    [[[lindex $items 0] related product] prop name]
+} -result {1 {1 1 1} pen}
+
+test has_many_config_errors {} -body {
+  list \
+    [errcode { oo::class create ::BadHm1 { DBRecord {table_name x fields {name {{n_ string}}} has_many {i {class C fk x}}} } }] \
+    [errcode { oo::class create ::BadHm2 { DBRecord {table_name x fields {id {{id_ int key}}} has_many {i {class C}}} } }]
+} -result {{TCLDB MODEL} {TCLDB MODEL}}
+
+test m2m_lazy {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set p1 [::app::Post get 1]
+  set p3 [::app::Post get 3]
+  set tcl [::app::Tag get 1]
+  list [names [$p1 related tags]] [$p3 related tags] \
+    [lmap p [$tcl related posts] { $p prop title }] \
+    [names [$p1 related tags -orderby {name desc}]]
+} -result {{tcl db} {} {p1 p2} {tcl db}}
+
+test m2m_fetch_one_query {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set out {}
+  set n [count_queries {
+    foreach p [::app::Post find_all -fetch tags -orderby title] {
+      lappend out [$p prop title] [names [$p related tags]]
+    }
+  }]
+  list $n $out
+} -result {2 {p1 {tcl db} p2 tcl p3 {}}}
+
+test m2m_fetch_nested {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set n [count_queries {
+    set p2 [::app::Post get 2 -fetch tags.posts]
+    set out [lmap t [$p2 related tags] {
+      list [$t prop name] [lmap p [$t related posts] { $p prop title }]
+    }]
+  }]
+  list $n $out
+} -result {3 {{tcl {p1 p2}}}}
+
+test m2m_in_condition_is_an_error {} -setup {setup; seed_posts} -cleanup teardown -body {
+  list [errcode { ::app::Post find_all {tags.name = :n} {n tcl} }] \
+    [errcode { ::app::Post find_all -exists tags }]
+} -result {{TCLDB RELATION} {TCLDB RELATION}}
+
+test m2m_link_many {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set p3 [::app::Post get 3]
+  $p3 related tags   ;# cached, cleared by link_many
+  set web [::app::Tag find {name = :n} {n web}]
+  set n1 [$p3 link_many tags $web 1]
+  set n2 [$p3 link_many tags 1 $web 2]
+  list $n1 $n2 [$p3 is_loaded tags] [names [$p3 related tags]] \
+    [$::tcldb::ds select_one {SELECT count(*) FROM post_tag WHERE post_id = 3}]
+} -result {2 1 0 {tcl db web} 3}
+
+test m2m_unlink_many {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set p1 [::app::Post get 1]
+  set tcl [::app::Tag get 1]
+  list [$p1 unlink_many tags $tcl 3] [names [$p1 related tags]] \
+    [lmap p [$tcl related posts] { $p prop title }]
+} -result {1 db p2}
+
+test m2m_set_many {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set p1 [::app::Post get 1]
+  set r1 [$p1 set_many tags {3 1}]
+  set t1 [names [$p1 related tags]]
+  set r2 [$p1 set_many tags {}]
+  list $r1 $t1 $r2 [$p1 related tags] [names [[::app::Post get 2] related tags]]
+} -result {{1 1} {tcl web} {0 2} {} tcl}
+
+test m2m_transaction {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set p3 [::app::Post get 3]
+  catch {
+    ::app::Post with_transaction {
+      $p3 link_many tags 1 2
+      error boom
+    }
+  }
+  set c [$::tcldb::ds open]
+  $p3 link_many tags 3 -transaction $c
+  set inside [$::tcldb::ds select_one {SELECT count(*) FROM post_tag WHERE post_id = 3} {} -transaction $c]
+  $::tcldb::ds close $c
+  list $inside [names [$p3 related tags]] [[$::tcldb::ds pool] busy_count]
+} -result {1 web 0}
+
+test m2m_link_errors {} -setup {setup; seed_posts} -cleanup teardown -body {
+  set p1 [::app::Post get 1]
+  list \
+    [errcode { $p1 link_many tags [::app::Post get 2] }] \
+    [errcode { $p1 link_many tags [::app::Tag new name x] }] \
+    [errcode { [::app::Post new title x] link_many tags 1 }] \
+    [errcode { [::app::Order new id 1] link_many items 1 }] \
+    [errcode { oo::class create ::BadM2m { DBRecord {table_name x fields {id {{id_ int key}}} many_to_many {t {class T through pt fk a}}} } }] \
+    [errcode { oo::class create ::BadM2m2 { DBRecord {table_name x fields {id {{id_ int key}}} many_to_many {t {class T through {p;t} fk a other_fk b}}} } }]
+} -result {{TCLDB RELATION} {TCLDB RELATION} {TCLDB MODEL} {TCLDB RELATION} {TCLDB MODEL} {TCLDB IDENT}}
+
+# ---------------------------------------------------------------- paginate
+
+test paginate_pages {} -setup setup -cleanup teardown -body {
+  foreach n {a b c d e f g} { [::app::Person new name $n] save }
+  set r [::app::Person paginate 2 3 -orderby name]
+  list [pnames [dict get $r items]] [dict remove $r items]
+} -result {{d e f} {total 7 page 2 per 3 pages 3}}
+
+test paginate_where_and_clamp {} -setup setup -cleanup teardown -body {
+  foreach n {a b c d e f g} { [::app::Person new name $n] save }
+  set last [::app::Person paginate 9 2 {name > :n} {n b} -orderby {name desc}]
+  set first [::app::Person paginate abc 2 -where {name > ?} -replacements b -orderby name]
+  set zero [::app::Person paginate 0 2 {name > :n} {n b} -orderby name]
+  list [pnames [dict get $last items]] [dict remove $last items] \
+    [pnames [dict get $first items]] [dict get $first page] [dict get $zero page]
+} -result {c {total 5 page 3 per 2 pages 3} {c d} 1 1}
+
+test paginate_empty_and_cap {} -setup setup -cleanup teardown -body {
+  set r [::app::Person paginate 3 5000]
+  dict remove $r items
+} -result {total 0 page 1 per 1000 pages 1}
+
+test paginate_with_fetch {} -setup {setup; seed_orders} -cleanup teardown -body {
+  set r [::app::Order paginate 1 2 -orderby code -fetch items]
+  lmap o [dict get $r items] { list [$o prop code] [$o is_loaded items] [llength [$o related items]] }
+} -result {{o1 1 3} {o2 1 1}}
+
+test paginate_with_relation_condition {} -setup {setup; seed} -cleanup teardown -body {
+  set r [::app::Person paginate 1 1 {company.name = :c} {c Acme} -orderby name -fetch company]
+  list [pnames [dict get $r items]] [dict get $r total] [dict get $r pages]
+} -result {ana 2 2}
+
+test paginate_errors {} -setup setup -cleanup teardown -body {
+  list [errcode { ::app::Person paginate 1 0 }] [errcode { ::app::Person paginate 1 x }] \
+    [errcode { ::app::Person paginate 1 2 -limit 3 }]
+} -result {{TCLDB ARGS} {TCLDB ARGS} {TCLDB ARGS}}
 
 cleanup_dbs
 cleanupTests

@@ -134,6 +134,144 @@ test mig_compatible_with_old_table {} -setup {
   $ds destroy
 } -result 2
 
+# ------------------------------------------------------------------ rollback
+
+proc mig_down_dir {} {
+  mdir {
+    1_a.sql {CREATE TABLE a (x text);
+-- down
+DROP TABLE a;}
+    2_b.sql {CREATE TABLE b (y text);
+INSERT INTO b (y) VALUES ('one');
+  -- DOWN  
+DROP TABLE b;}
+    3_c.sql {CREATE TABLE c (z text);
+--down
+-- nothing to drop, just a comment ; here
+DROP TABLE c}
+  }
+}
+
+test mig_parts {} -body {
+  list \
+    [::tcldb::migrations::parts "CREATE TABLE a (x text);\n -- Down \r\nDROP TABLE a;"] \
+    [::tcldb::migrations::parts "CREATE TABLE a (x text); -- down\n"] \
+    [::tcldb::migrations::parts "-- downgrade notes\nSELECT 1"]
+} -result {{{CREATE TABLE a (x text);
+} {
+DROP TABLE a;} 1} {{CREATE TABLE a (x text); -- down
+} {} 0} {{-- downgrade notes
+SELECT 1} {} 0}}
+
+test mig_run_ignores_down_part {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mig_down_dir]
+  list [::tcldb::migrations::run $d $ds] [tables $ds] [$ds raw_sql {SELECT y FROM b}]
+} -cleanup {
+  $ds destroy
+} -result {{1 2 3} {a b c tcldb_migrations} one}
+
+test mig_rollback_last {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mig_down_dir]
+  ::tcldb::migrations::run $d $ds
+  set r1 [::tcldb::migrations::rollback $d 1 $ds]
+  set t1 [tables $ds]
+  set r2 [::tcldb::migrations::rollback $d 5 $ds]
+  list $r1 $t1 $r2 [tables $ds] [::tcldb::migrations::list_migrations $ds] \
+    [::tcldb::migrations::rollback $d 1 $ds] [::tcldb::migrations::run $d $ds]
+} -cleanup {
+  $ds destroy
+} -result {3 {a b tcldb_migrations} {2 1} tcldb_migrations {} {} {1 2 3}}
+
+test mig_rollback_default_datasource_and_steps {} -setup {
+  set ::tcldb::ds [new_ds]
+} -body {
+  set d [mig_down_dir]
+  ::tcldb::migrations::run $d
+  list [::tcldb::migrations::rollback $d] [::tcldb::migrations::rollback $d 0] \
+    [lsort [::tcldb::migrations::list_migrations]]
+} -cleanup {
+  $::tcldb::ds destroy
+  set ::tcldb::ds {}
+} -result {3 {} {1 2}}
+
+test mig_rollback_without_down_undoes_nothing {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {
+    1_a.sql {CREATE TABLE a (x text);}
+    2_b.sql "CREATE TABLE b (y text);\n-- down\nDROP TABLE b;"
+  }]
+  ::tcldb::migrations::run $d $ds
+  catch {::tcldb::migrations::rollback $d 2 $ds} msg opts
+  list [dict get $opts -errorcode] [string match "*migration 1*1_a.sql*" $msg] \
+    [tables $ds] [lsort [::tcldb::migrations::list_migrations $ds]]
+} -cleanup {
+  $ds destroy
+} -result {{TCLDB MIGRATION} 1 {a b tcldb_migrations} {1 2}}
+
+test mig_rollback_missing_file {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mig_down_dir]
+  ::tcldb::migrations::run $d $ds
+  file delete [file join $d 3_c.sql]
+  catch {::tcldb::migrations::rollback $d 1 $ds} msg opts
+  list [dict get $opts -errorcode] [string match "*migration 3*" $msg] [tables $ds]
+} -cleanup {
+  $ds destroy
+} -result {{TCLDB MIGRATION} 1 {a b c tcldb_migrations}}
+
+test mig_rollback_failure_keeps_record {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {1_a.sql "CREATE TABLE a (x text);\n-- down\nDROP TABLE a; DROP TABLE nope;"}]
+  ::tcldb::migrations::run $d $ds
+  catch {::tcldb::migrations::rollback $d 1 $ds} msg
+  list [string match "rollback of migration 1 failed:*" $msg] [tables $ds] \
+    [::tcldb::migrations::list_migrations $ds]
+} -cleanup {
+  $ds destroy
+} -result {1 {a tcldb_migrations} 1}
+
+test mig_rollback_old_table {} -setup {
+  set ds [new_ds]
+} -body {
+  $ds exec {create table tcldb_migrations (id integer primary key AUTOINCREMENT, version varchar(10) not null)}
+  $ds exec {CREATE TABLE a (x text)}
+  $ds exec {INSERT INTO tcldb_migrations (version) VALUES ('001')}
+  set d [mdir {001.sql "CREATE TABLE a (x text);\n-- down\nDROP TABLE a;"}]
+  list [::tcldb::migrations::rollback $d 1 $ds] [::tcldb::migrations::list_migrations $ds] [tables $ds]
+} -cleanup {
+  $ds destroy
+} -result {1 {} tcldb_migrations}
+
+test mig_rollback_bad_steps {} -body {
+  errcode { ::tcldb::migrations::rollback [mdir {}] x }
+} -result {TCLDB ARGS}
+
+test mig_status {} -setup {
+  set ds [new_ds]
+} -body {
+  set d [mdir {
+    1_a.sql "CREATE TABLE a (x text);\n-- down\nDROP TABLE a;"
+    2_b.sql {CREATE TABLE b (y text);}
+  }]
+  ::tcldb::migrations::run $d $ds
+  set f [open [file join $d 3_c.sql] w]
+  puts $f "CREATE TABLE c (z text);\n-- down\nDROP TABLE c;"
+  close $f
+  $ds exec {INSERT INTO tcldb_migrations (version) VALUES ('9')}
+  lmap s [::tcldb::migrations::status $d $ds] {
+    list [dict get $s version] [file tail [dict get $s file]] [dict get $s applied] [dict get $s down]
+  }
+} -cleanup {
+  $ds destroy
+} -result {{1 1_a.sql 1 1} {2 2_b.sql 1 0} {3 3_c.sql 0 1} {9 {} 1 0}}
+
 foreach d [lappend ::mdirs] { file delete -force $d }
 cleanup_dbs
 cleanupTests

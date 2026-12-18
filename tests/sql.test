@@ -26,6 +26,12 @@ test sql_build_simple {} -body {
   ::tcldb::sqlbuilder::build test $cols
 } -result {SELECT X0.id_, X0.name_ FROM test X0}
 
+test sql_build_extra_columns {} -body {
+  set q [::tcldb::sqlbuilder::query tag $cols -extra {{J.post_id AS owner_}} \
+    -join {INNER JOIN post_tag J ON J.tag_id = X0.id_}]
+  list [dict get $q sql] [dict get $q layout]
+} -result {{SELECT X0.id_, X0.name_, J.post_id AS owner_ FROM tag X0 INNER JOIN post_tag J ON J.tag_id = X0.id_} {{{} {id name}}}}
+
 test sql_build_count {} -body {
   ::tcldb::sqlbuilder::build test $cols -count
 } -result {SELECT COUNT(*) FROM test X0}

@@ -34,6 +34,8 @@ namespace eval ::tcldb::sqlbuilder {
   #   -not_exists {rel ?cond?}  NOT EXISTS subquery on a relation (repeatable)
   #   -list {name ...}    params holding lists, expanded in `IN (:name)`
   #   -fetch {rel rel.sub}  select the columns of related tables (eager load)
+  #   -extra {sql ...}    raw select expressions added after the columns
+  #                       (not in the layout; give each one an alias)
   #   -relations dict     static relation specs (see Relation below)
   #   -resolver cmd       command prefix called with a relation path (list),
   #                       returns a relation spec or "" when not a relation
@@ -56,7 +58,7 @@ namespace eval ::tcldb::sqlbuilder {
     lassign [::tcldb::util::parse $args 0 {
       -where {} -params {} -replacements {} -orderby {} -groupby {}
       -limit -1 -offset -1 -cols {} -alias X0 -fetch {}
-      -relations {} -resolver {} -dialect sqlite3 -list {} -prefix X
+      -relations {} -resolver {} -dialect sqlite3 -list {} -prefix X -extra {}
     } {-count -one} {-join -native -exists -not_exists}] _ opts
 
     if {$debug} {
@@ -169,6 +171,7 @@ namespace eval ::tcldb::sqlbuilder {
       if {[llength $layout] > 1} {
         set select [lmap c $select { string cat $c " AS " [string map {. _} $c] }]
       }
+      lappend select {*}[dict get $opts -extra]
       set select [join $select {, }]
     }
 

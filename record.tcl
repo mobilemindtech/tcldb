@@ -31,13 +31,19 @@
 # [$p related company] prop name
 # </code>
 #
-# Relations (single entity only):
-#   belongs_to name {class Cls fk local_field}   fk lives in this model
-#   has_one    name {class Cls fk remote_field}  fk lives in the related model
+# Relations:
+#   belongs_to   name {class Cls fk local_field}   fk lives in this model
+#   has_one      name {class Cls fk remote_field}  fk lives in the related model
+#   has_many     name {class Cls fk remote_field}  like has_one, a collection
+#   many_to_many name {class Cls through table fk column other_fk column}
+#                the join table has a column referencing this model's key
+#                (fk) and one referencing the key of Cls (other_fk)
 #
-# Relations can be used in conditions and ordering (`company.name`), which
-# adds a LEFT JOIN, eager loaded with `-fetch {company company.country}` (a
-# single query) or lazily loaded with `$obj related company`.
+# Single relations can be used in conditions and ordering (`company.name`),
+# which adds a LEFT JOIN, eager loaded with `-fetch {company company.country}`
+# (a single query) or lazily loaded with `$obj related company`.
+# Collections are eager loaded with one extra query per collection
+# (`-fetch {items items.product}`) or lazily with `$obj related items`.
 
 namespace eval ::tcldb::record {
 
@@ -60,7 +66,8 @@ namespace eval ::tcldb::record {
   # Tcl 8.6, where a definition script cannot get the name of its class.
   proc DBRecord {cfg} {
     set cfg [::tcldb::util::config $cfg {
-      table_name {} fields {} belongs_to {} has_one {} datasource {}
+      table_name {} fields {} belongs_to {} has_one {} has_many {}
+      many_to_many {} datasource {}
     } DBRecord]
 
     # validate now, so a bad definition fails when the class is created
@@ -70,7 +77,7 @@ namespace eval ::tcldb::record {
     uplevel 1 {superclass ::tcldb::record::DBModel}
 
     # static methods
-    foreach action {get find_by_key find find_all count exists insert_many} {
+    foreach action {get find_by_key find find_all count exists insert_many paginate} {
       uplevel 1 [list self method $action {args} \
         "::tcldb::record::Dispatch \[self\] $action {*}\$args"]
     }
@@ -177,12 +184,33 @@ oo::define ::tcldb::record::DBModel {
   # $person related company           ;# cached or lazy loaded
   # $person related company -reload   ;# always load
   # $person related company $company  ;# set (also sets the fk field)
+  # $order related items              ;# collection: list, cached
+  # $order related items -orderby {name desc}  ;# always load, not cached
   # </code>
   #
-  # @return the entity or "" when there is none
+  # Collections accept `-reload`, `-orderby {f ?asc|desc? ...}`,
+  # `-fetch {rel ...}` and `-transaction conn`.
+  #
+  # @return the entity or "" when there is none (a list for collections)
   method related {name args} {
     set domain [my domain]
-    $domain relation $name ;# validate
+    set rel [$domain relation $name]
+
+    if {[dict get $rel kind] in {has_many many_to_many}} {
+      lassign [::tcldb::util::parse $args 0 \
+        {-orderby {} -fetch {} -transaction {}} {-reload}] _ opts
+      set reload [dict get $opts -reload]
+      dict unset opts -reload
+      set custom [expr {[dict get $opts -orderby] ne ""}]
+      if {!$reload && !$custom && [dict exists $Related $name]} {
+        return [dict get $Related $name]
+      }
+      set objs [$domain load_related [self] $name {*}$opts]
+      if {!$custom} {
+        dict set Related $name $objs
+      }
+      return $objs
+    }
 
     if {[llength $args] == 1 && [lindex $args 0] ne "-reload"} {
       set obj [lindex $args 0]
@@ -214,10 +242,37 @@ oo::define ::tcldb::record::DBModel {
     dict set Related $name $obj
   }
 
-  # Forget loaded related entities
-  method clear_related {} {
-    set Related [dict create]
+  # Forget loaded related entities (all or one relation)
+  method clear_related {{name {}}} {
+    if {$name eq ""} {
+      set Related [dict create]
+    } else {
+      dict unset Related $name
+    }
   }
+
+  # Add links of a many_to_many relation (entities or keys). Links that
+  # already exist are ignored.
+  #
+  # <code>
+  # $post link_many tags $tcl $db ?-transaction conn?
+  # </code>
+  #
+  # @return number of links added
+  method link_many {name args} { [my domain] link_many [self] $name {*}$args }
+
+  # Remove links of a many_to_many relation (entities or keys)
+  # @return number of links removed
+  method unlink_many {name args} { [my domain] unlink_many [self] $name {*}$args }
+
+  # Replace the links of a many_to_many relation
+  #
+  # <code>
+  # $post set_many tags [list $tcl $db] ?-transaction conn?
+  # </code>
+  #
+  # @return {added removed}
+  method set_many {name items args} { [my domain] set_many [self] $name $items {*}$args }
 }
 
 # ----------------------------------------------------------------------- Domain
@@ -262,24 +317,38 @@ oo::define ::tcldb::record::Domain {
     }
 
     set Relations [dict create]
-    foreach kind {belongs_to has_one} {
+    foreach kind {belongs_to has_one has_many many_to_many} {
       dict for {name rdef} [dict get $cfg $kind] {
         ::tcldb::util::ident $name "relation name of $cls" 0
         if {[dict exists $Fields $name] || [dict exists $Relations $name]} {
           return -code error -errorcode {TCLDB MODEL} "$cls: duplicated name \"$name\""
         }
-        set rdef [::tcldb::util::config $rdef {class {} fk {}} "$cls relation $name"]
-        if {[dict get $rdef class] eq "" || [dict get $rdef fk] eq ""} {
-          return -code error -errorcode {TCLDB MODEL} \
-            "$cls relation $name: class and fk are required"
+        if {$kind eq "many_to_many"} {
+          set rdef [::tcldb::util::config $rdef {class {} through {} fk {} other_fk {}} \
+            "$cls relation $name"]
+          dict for {k v} $rdef {
+            if {$v eq ""} {
+              return -code error -errorcode {TCLDB MODEL} \
+                "$cls relation $name: class, through, fk and other_fk are required"
+            }
+          }
+          ::tcldb::util::ident [dict get $rdef through] "through table of $cls.$name"
+          ::tcldb::util::ident [dict get $rdef fk] "fk column of $cls.$name" 0
+          ::tcldb::util::ident [dict get $rdef other_fk] "other_fk column of $cls.$name" 0
+        } else {
+          set rdef [::tcldb::util::config $rdef {class {} fk {}} "$cls relation $name"]
+          if {[dict get $rdef class] eq "" || [dict get $rdef fk] eq ""} {
+            return -code error -errorcode {TCLDB MODEL} \
+              "$cls relation $name: class and fk are required"
+          }
         }
         if {$kind eq "belongs_to" && ![dict exists $Fields [dict get $rdef fk]]} {
           return -code error -errorcode {TCLDB MODEL} \
             "$cls relation $name: fk \"[dict get $rdef fk]\" is not a field of $cls"
         }
-        if {$kind eq "has_one" && $Key eq ""} {
+        if {$kind ne "belongs_to" && $Key eq ""} {
           return -code error -errorcode {TCLDB MODEL} \
-            "$cls relation $name: has_one requires a key field"
+            "$cls relation $name: $kind requires a key field"
         }
         dict set rdef kind $kind
         dict set Relations $name $rdef
@@ -341,9 +410,19 @@ oo::define ::tcldb::record::Domain {
       "$Cls relation $name: class \"$cname\" not found"
   }
 
-  # Relation spec for the sql builder (see ::tcldb::sqlbuilder::query)
+  # true for has_many and many_to_many
+  method is_collection {name} {
+    expr {[dict get [my relation $name] kind] in {has_many many_to_many}}
+  }
+
+  # Relation spec for the sql builder (see ::tcldb::sqlbuilder::query).
+  # has_many is joined like has_one (one row per related entity).
   method relation_spec {name} {
     set rel [my relation $name]
+    if {[dict get $rel kind] eq "many_to_many"} {
+      return -code error -errorcode {TCLDB RELATION} \
+        "$Cls relation $name: many_to_many relations cannot be used in conditions, ordering or joins"
+    }
     set target [my related_domain $name]
     set fk [dict get $rel fk]
 
@@ -405,12 +484,22 @@ oo::define ::tcldb::record::Domain {
     }
   }
 
-  # Load a related entity from the database
-  method load_related {entity name} {
+  # Load a related entity from the database. For collections, args are
+  # the options of load_collection and the result is a list.
+  method load_related {entity name args} {
     set rel [my relation $name]
-    set fk [dict get $rel fk]
     set target [my related_domain $name]
     set tcls [$target cls]
+
+    if {[my is_collection $name]} {
+      set id [$entity prop $Key]
+      if {$id eq ""} {
+        return {}
+      }
+      return [dict get [my load_collection $name [list $id] {*}$args] $id]
+    }
+
+    set fk [dict get $rel fk]
 
     if {[dict get $rel kind] eq "belongs_to"} {
       set id [$entity prop $fk]
@@ -425,6 +514,295 @@ oo::define ::tcldb::record::Domain {
       return ""
     }
     return [$target find $tcls "$fk = :_fk" [dict create _fk $id]]
+  }
+
+  # Load a collection relation for several entities of this model, with
+  # one query per 500 keys.
+  #
+  # @param name relation name (has_many or many_to_many)
+  # @param keys keys of the entities of this model
+  # @param args ?-orderby {...}? ?-fetch {...}? ?-transaction conn?
+  #             the default order is the key of the related model
+  # @return dict key -> list of related entities (every key is present)
+  method load_collection {name keys args} {
+    lassign [::tcldb::util::parse $args 0 {-orderby {} -fetch {} -transaction {}}] _ opts
+    set rel [my relation $name]
+    set target [my related_domain $name]
+    set tcls [$target cls]
+    set orderby [dict get $opts -orderby]
+    if {$orderby eq ""} {
+      set orderby [$target key]
+    }
+    set qopts [list -orderby $orderby -fetch [dict get $opts -fetch] \
+      -transaction [dict get $opts -transaction]]
+
+    set result [dict create]
+    foreach k $keys {
+      if {$k ne ""} {
+        dict set result $k {}
+      }
+    }
+    set keys [dict keys $result]
+
+    for {set i 0} {$i < [llength $keys]} {incr i 500} {
+      set chunk [lrange $keys $i [expr {$i + 499}]]
+      if {[dict get $rel kind] eq "has_many"} {
+        set fk [dict get $rel fk]
+        if {![dict exists [$target columns] $fk]} {
+          return -code error -errorcode {TCLDB RELATION} \
+            "$Cls relation $name: fk \"$fk\" is not a field of $tcls"
+        }
+        set pairs {}
+        foreach obj [$target find_all $tcls "$fk IN (:_keys)" [dict create _keys $chunk] \
+                       -list _keys {*}$qopts] {
+          lappend pairs [$obj prop $fk] $obj
+        }
+      } else {
+        set pairs [$target find_linked [dict get $rel through] [dict get $rel fk] \
+          [dict get $rel other_fk] $chunk {*}$qopts]
+      }
+      foreach {k obj} $pairs {
+        dict lappend result $k $obj
+      }
+    }
+    return $result
+  }
+
+  # Entities of this model linked through a join table, used by
+  # many_to_many relations (one query).
+  #
+  # @param through  join table
+  # @param fk       column of the join table referencing the owner key
+  # @param other_fk column of the join table referencing this model's key
+  # @param keys     owner keys
+  # @param args     ?-orderby {...}? ?-fetch {...}? ?-transaction conn?
+  # @return flat list {owner_key entity ...}
+  method find_linked {through fk other_fk keys args} {
+    my require_key
+    set kcol [my column $Key]
+    lassign [my BuildQuery [list \
+      -join "INNER JOIN $through XJ ON XJ.$other_fk = X0.$kcol" \
+      -native "XJ.$fk IN (:_keys)" -params [dict create _keys $keys] -list _keys {*}$args] \
+      [list -extra [list "XJ.$fk AS tcldb_owner_"]]] ds q txopts colls
+    set rows [$ds raw_sql [dict get $q sql] [dict get $q params] {*}$txopts]
+    set layout [dict get $q layout]
+    set pairs {}
+    set objs {}
+    foreach row $rows {
+      set obj [my RowToEntity $row $layout]
+      lappend pairs [lindex $row end] $obj
+      lappend objs $obj
+    }
+    my FetchCollections $objs $colls $txopts
+    return $pairs
+  }
+
+  # Split fetch paths into paths loaded with joins (single relations) and
+  # collections, loaded with extra queries.
+  #
+  # @return {joins colls}, colls is a dict {prefix name} -> nested paths,
+  #         where prefix is the path of single relations before the
+  #         collection and the nested paths are fetched on its entities
+  method SplitFetch {fetch} {
+    set joins {}
+    set colls [dict create]
+    foreach p [string map {, " "} $fetch] {
+      set parts [split $p .]
+      set domain [self]
+      set found -1
+      set i 0
+      foreach name $parts {
+        if {![dict exists [$domain relations] $name]} {
+          break
+        }
+        if {[$domain is_collection $name]} {
+          set found $i
+          break
+        }
+        set domain [$domain related_domain $name]
+        incr i
+      }
+      if {$found < 0} {
+        lappend joins $p
+        continue
+      }
+      set prefix [lrange $parts 0 [expr {$found - 1}]]
+      if {[llength $prefix] > 0} {
+        lappend joins [join $prefix .]
+      }
+      set k [list $prefix [lindex $parts $found]]
+      if {![dict exists $colls $k]} {
+        dict set colls $k {}
+      }
+      set rest [join [lrange $parts [expr {$found + 1}] end] .]
+      if {$rest ne ""} {
+        dict lappend colls $k $rest
+      }
+    }
+    list $joins $colls
+  }
+
+  # Load the collections (from SplitFetch) of loaded entities
+  method FetchCollections {entities colls txopts} {
+    if {[llength $entities] == 0} {
+      return
+    }
+    dict for {k rest} $colls {
+      lassign $k prefix name
+      set owners $entities
+      foreach r $prefix {
+        set next {}
+        foreach o $owners {
+          set obj [$o related $r]
+          if {$obj ne ""} {
+            lappend next $obj
+          }
+        }
+        set owners $next
+      }
+      if {[llength $owners] == 0} {
+        continue
+      }
+      set domain [[lindex $owners 0] domain]
+      set key [$domain key]
+      set found [$domain load_collection $name [lmap o $owners { $o prop $key }] \
+        -fetch $rest {*}$txopts]
+      foreach o $owners {
+        set id [$o prop $key]
+        $o cache_related $name [expr {[dict exists $found $id] ? [dict get $found $id] : {}}]
+      }
+    }
+  }
+
+  # Add many_to_many links (inside a transaction)
+  method AddLinks {rel id keys conn} {
+    set ds [my ds]
+    set through [dict get $rel through]
+    set fk [dict get $rel fk]
+    set ofk [dict get $rel other_fk]
+    set existing [my LinkedKeys $rel $id $keys $conn]
+    set rows {}
+    foreach k $keys {
+      if {$k ni $existing} {
+        lappend rows [dict create $fk $id $ofk $k]
+      }
+    }
+    if {[llength $rows] == 0} {
+      return 0
+    }
+    $ds insert_many $through $rows -transaction $conn
+  }
+
+  # Keys linked to an owner, all or only those in keys (when not "")
+  method LinkedKeys {rel id keys conn} {
+    set ds [my ds]
+    set through [dict get $rel through]
+    set fk [dict get $rel fk]
+    set ofk [dict get $rel other_fk]
+    set sql "SELECT $ofk FROM $through WHERE $fk = :_id"
+    if {$keys eq ""} {
+      set rows [$ds select $sql [dict create _id $id] -transaction $conn]
+      return [lmap r $rows { lindex $r 0 }]
+    }
+    set result {}
+    for {set i 0} {$i < [llength $keys]} {incr i 500} {
+      set chunk [lrange $keys $i [expr {$i + 499}]]
+      foreach r [$ds select "$sql AND $ofk IN (:_keys)" [dict create _id $id _keys $chunk] \
+                   -list _keys -transaction $conn] {
+        lappend result [lindex $r 0]
+      }
+    }
+    return $result
+  }
+
+  # Remove many_to_many links (inside a transaction)
+  method RemoveLinks {rel id keys conn} {
+    set ds [my ds]
+    set n 0
+    for {set i 0} {$i < [llength $keys]} {incr i 500} {
+      set chunk [lrange $keys $i [expr {$i + 499}]]
+      incr n [$ds exec "DELETE FROM [dict get $rel through] WHERE [dict get $rel fk] = :_id\
+        AND [dict get $rel other_fk] IN (:_keys)" [dict create _id $id _keys $chunk] \
+        -list _keys -transaction $conn]
+    }
+    return $n
+  }
+
+  # Replace many_to_many links (inside a transaction)
+  method SetLinks {rel id keys conn} {
+    set existing [my LinkedKeys $rel $id {} $conn]
+    set remove {}
+    foreach k $existing {
+      if {$k ni $keys && $k ni $remove} {
+        lappend remove $k
+      }
+    }
+    set removed [my RemoveLinks $rel $id $remove $conn]
+    list [my AddLinks $rel $id $keys $conn] $removed
+  }
+
+  # many_to_many relation definition, the owner key and the keys of items
+  # (entities of the related model or keys)
+  method LinkArgs {entity name items} {
+    set rel [my relation $name]
+    if {[dict get $rel kind] ne "many_to_many"} {
+      return -code error -errorcode {TCLDB RELATION} \
+        "$Cls relation $name is not a many_to_many relation"
+    }
+    set id [$entity prop $Key]
+    if {$id eq ""} {
+      return -code error -errorcode {TCLDB MODEL} "$Cls entity has no key: save it first"
+    }
+    set target [my related_domain $name]
+    set tcls [$target cls]
+    $target require_key
+    set keys {}
+    foreach item $items {
+      if {[info object isa object $item]} {
+        if {![info object isa typeof $item $tcls]} {
+          return -code error -errorcode {TCLDB RELATION} \
+            "$Cls relation $name expects an instance of $tcls or a key, got \"$item\""
+        }
+        set k [$item prop [$target key]]
+        if {$k eq ""} {
+          return -code error -errorcode {TCLDB RELATION} \
+            "$Cls relation $name: $tcls entity has no key, save it first"
+        }
+      } else {
+        set k $item
+      }
+      if {$k eq ""} {
+        return -code error -errorcode {TCLDB RELATION} "$Cls relation $name: empty key"
+      }
+      if {$k ni $keys} {
+        lappend keys $k
+      }
+    }
+    list $rel $id $keys
+  }
+
+  method link_many {entity name args} {
+    lassign [::tcldb::util::parse $args [llength $args] {-transaction {}}] items opts
+    lassign [my LinkArgs $entity $name $items] rel id keys
+    set n [[my ds] run_tx [list [namespace which my] AddLinks $rel $id $keys] {*}$opts]
+    $entity clear_related $name
+    return $n
+  }
+
+  method unlink_many {entity name args} {
+    lassign [::tcldb::util::parse $args [llength $args] {-transaction {}}] items opts
+    lassign [my LinkArgs $entity $name $items] rel id keys
+    set n [[my ds] run_tx [list [namespace which my] RemoveLinks $rel $id $keys] {*}$opts]
+    $entity clear_related $name
+    return $n
+  }
+
+  method set_many {entity name items args} {
+    set opts [my TxOpts $args]
+    lassign [my LinkArgs $entity $name $items] rel id keys
+    set r [[my ds] run_tx [list [namespace which my] SetLinks $rel $id $keys] {*}$opts]
+    $entity clear_related $name
+    return $r
   }
 
   # ------------------------------------------------------------------ mapping
@@ -490,6 +868,9 @@ oo::define ::tcldb::record::Domain {
   # ------------------------------------------------------------------ queries
 
   # Parse `?where? ?params? ?options?` and build the query
+  #
+  # @return {ds query txopts colls}, colls are the collections to fetch
+  #         (see SplitFetch and FetchCollections)
   method BuildQuery {arglist extra} {
     lassign [::tcldb::util::parse $arglist 2 \
       $::tcldb::record::QueryOpts {} $::tcldb::record::QueryMulti] pos opts
@@ -507,6 +888,9 @@ oo::define ::tcldb::record::Domain {
     set txopts [list -transaction [dict get $opts -transaction]]
     dict unset opts -transaction
 
+    lassign [my SplitFetch [dict get $opts -fetch]] joins colls
+    dict set opts -fetch $joins
+
     set bargs {}
     dict for {k v} $opts {
       if {$k in $::tcldb::record::QueryMulti} {
@@ -519,23 +903,70 @@ oo::define ::tcldb::record::Domain {
     set ds [my ds]
     set q [::tcldb::sqlbuilder::query $Table $Columns {*}$bargs {*}$extra \
       -resolver [list [self] resolve] -dialect [$ds driver]]
-    list $ds $q $txopts
+    list $ds $q $txopts $colls
   }
 
   method find_all {cls args} {
-    lassign [my BuildQuery $args {}] ds q txopts
+    lassign [my BuildQuery $args {}] ds q txopts colls
     set rows [$ds raw_sql [dict get $q sql] [dict get $q params] {*}$txopts]
     set layout [dict get $q layout]
-    lmap row $rows { my RowToEntity $row $layout }
+    set objs [lmap row $rows { my RowToEntity $row $layout }]
+    my FetchCollections $objs $colls $txopts
+    return $objs
   }
 
   method find {cls args} {
-    lassign [my BuildQuery $args {-limit 1}] ds q txopts
+    lassign [my BuildQuery $args {-limit 1}] ds q txopts colls
     set row [$ds raw_sql_first [dict get $q sql] [dict get $q params] {*}$txopts]
     if {[llength $row] == 0} {
       return ""
     }
-    my RowToEntity $row [dict get $q layout]
+    set obj [my RowToEntity $row [dict get $q layout]]
+    my FetchCollections [list $obj] $colls $txopts
+    return $obj
+  }
+
+  # A page of entities: Person paginate page per ?where? ?params? ?options?
+  #
+  # Options are the ones of find_all, except -limit and -offset. page is
+  # 1-based: a value that is not an integer or is less than 1 means 1, a
+  # page after the last one means the last one. per must be a positive
+  # integer, at most 1000 (larger values are capped).
+  #
+  # @return dict {items list total n page p per k pages m},
+  #         pages = max(1, ceil(total / per))
+  method paginate {cls page per args} {
+    if {![string is entier -strict $per] || $per < 1} {
+      return -code error -errorcode {TCLDB ARGS} \
+        "per must be a positive integer, got \"$per\""
+    }
+    set per [expr {min($per, 1000)}]
+    if {![string is entier -strict $page] || $page < 1} {
+      set page 1
+    }
+
+    lassign [::tcldb::util::parse $args 2 \
+      $::tcldb::record::QueryOpts {} $::tcldb::record::QueryMulti] pos opts
+    if {[dict get $opts -limit] != -1 || [dict get $opts -offset] != -1} {
+      return -code error -errorcode {TCLDB ARGS} "paginate does not accept -limit or -offset"
+    }
+    set cargs $pos
+    dict for {k v} $opts {
+      if {$k in {-orderby -fetch -cols -limit -offset}} {
+        continue
+      }
+      if {$k in $::tcldb::record::QueryMulti} {
+        foreach item $v { lappend cargs $k $item }
+      } else {
+        lappend cargs $k $v
+      }
+    }
+
+    set total [my count $cls {*}$cargs]
+    set pages [expr {max(1, ($total + $per - 1) / $per)}]
+    set page [expr {min($page, $pages)}]
+    set items [my find_all $cls {*}$args -limit $per -offset [expr {($page - 1) * $per}]]
+    dict create items $items total $total page $page per $per pages $pages
   }
 
   method count {cls args} {

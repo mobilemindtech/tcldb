@@ -299,6 +299,8 @@ Each field is `name {{column type ?key?} ?{json NAME type}?}`:
 | `fields`     | Fields (required) |
 | `belongs_to` | Relations whose foreign key is in this table |
 | `has_one`    | Relations whose foreign key is in the related table |
+| `has_many`   | Collections whose foreign key is in the related table |
+| `many_to_many` | Collections linked through a join table |
 | `datasource` | DataSource object for this model (default `::tcldb::ds`) |
 
 Models extend `Props` from tcl-tools, so all of its methods are available: `prop`, `props`, `present`, `propdef`, `to_dict`, `from_dict` and so on. Only declared fields are accepted as props.
@@ -339,6 +341,7 @@ Person find_all {active = :a} {a 1} -orderby {name desc} -limit 10 -offset 20
 Person find_all -where {name LIKE ?} -replacements {A%}
 Person count {active = :a} {a 1}
 Person exists {name = :name} {name Ana}           ;# 1 or 0
+Person paginate 2 20 {active = :a} {a 1} -orderby name   ;# see Pagination
 ```
 
 Arguments: `?where? ?params? ?options?`. The where clause uses **field names**, which are translated to columns: `name = :name` becomes `X0.name_ = :name`. String literals, `:params` and function names are left as they are.
@@ -359,6 +362,23 @@ Arguments: `?where? ?params? ?options?`. The where clause uses **field names**, 
 | `-exists {rel ?cond?}` | `EXISTS` subquery on a relation (repeatable) |
 | `-not_exists {rel ?cond?}` | `NOT EXISTS` subquery on a relation (repeatable) |
 | `-transaction conn` | Run on this connection |
+
+### Pagination
+
+```tcl
+set page [Person paginate 2 20 {active = :a} {a 1} -orderby {name} -fetch company]
+dict get $page items    ;# entities of page 2
+dict get $page total    ;# rows matching the condition
+dict get $page pages    ;# max(1, ceil(total / per))
+dict get $page page     ;# the page returned
+dict get $page per      ;# the page size used
+```
+
+`paginate page per ?where? ?params? ?options?` takes the options of `find_all` except `-limit` and `-offset`. The total comes from `count` with the same condition, parameters, `-exists`, `-native` and so on.
+
+- `page` starts at 1. A value that is not an integer, or is less than 1, means 1.
+- A page after the last one returns the **last page** (and `page` says which one). With no rows, page 1 is returned with no items and `pages` is 1.
+- `per` must be a positive integer, otherwise the error is `TCLDB ARGS`. Values above 1000 are capped at 1000.
 
 ### IN, EXISTS, subqueries and native conditions
 
@@ -403,7 +423,7 @@ Person find_all -native {X0.id_ % 2 = 0} -native {X0.active_ = :a} -params {a 1}
 
 ### Relations
 
-Only single-entity relations are supported: `belongs_to` and `has_one`. There are no collections (`has_many`).
+There are single-entity relations, `belongs_to` and `has_one`, and collections, `has_many` and `many_to_many` (see [Collections](#collections)).
 
 ```tcl
 oo::class create Country {
@@ -490,6 +510,104 @@ $profile save
 
 The related entity must be an instance of the declared class and, for `belongs_to`, must already be saved so that it has a key.
 
+### Collections
+
+```tcl
+oo::class create Order {
+  DBRecord {
+    table_name orders
+    fields {
+      id   {{id_ int key}}
+      code {{code_ string}}
+    }
+    has_many {
+      items {class OrderItem fk order_id}
+    }
+  }
+}
+
+oo::class create OrderItem {
+  DBRecord {
+    table_name order_item
+    fields {
+      id         {{id_ int key}}
+      order_id   {{order_id_ int}}
+      product_id {{product_id_ int}}
+      name       {{name_ string}}
+    }
+    belongs_to {
+      product {class Product fk product_id}
+    }
+  }
+}
+
+oo::class create Post {
+  DBRecord {
+    table_name post
+    fields {
+      id    {{id_ int key}}
+      title {{title_ string}}
+    }
+    many_to_many {
+      tags {class Tag through post_tag fk post_id other_fk tag_id}
+    }
+  }
+}
+```
+
+- `has_many name {class Cls fk field}`: like `has_one`, but a list. `field` belongs to `Cls` and references the key of this model.
+- `many_to_many name {class Cls through table fk column other_fk column}`: `table` is a join table without a model. Its column `fk` references the key of this model and `other_fk` references the key of `Cls`. These are **column names**, used as given.
+- Both need a key field in this model; `many_to_many` also in `Cls`.
+
+**Loading.** `related` returns a list, ordered by the key of the related model, and caches it like the single relations:
+
+```tcl
+$order related items                       ;# list of OrderItem, cached
+$order related items -reload               ;# query again
+$order related items -orderby {name desc}  ;# custom order: always queried, not cached
+$order related items -fetch product        ;# also eager load the items' relations
+$post related tags                         ;# list of Tag
+$order clear_related items                 ;# drop this relation from the cache
+```
+
+An entity without a key (not saved yet) has an empty collection.
+
+**Eager loading.** `-fetch` loads a collection for every entity returned with **one extra query** per collection (`WHERE fk IN (...)`, in batches of 500 keys), not with a join. The rows are not multiplied, so `-limit` and `-offset` apply to the parent rows:
+
+```tcl
+foreach o [Order find_all -fetch {items items.product} -orderby code -limit 20] {
+  foreach item [$o related items] {          ;# no query
+    puts "[$o prop code]: [$item prop name] [[$item related product] prop name]"
+  }
+}
+Post find_all -fetch tags                    ;# 2 queries: posts, then tags of all posts
+OrderItem find_all -fetch order.items        ;# a collection under a single relation
+Post get 1 -fetch tags.posts                 ;# collections under collections (one query each)
+```
+
+Paths can mix single relations and collections at any depth: single relations are joined, and each collection on the path costs one query.
+
+**Conditions.** A `has_many` relation works in `-exists` and `-not_exists` like `has_one`:
+
+```tcl
+Order find_all -exists {items {product.name = :p}} -params {p pen}
+Order find_all -not_exists items
+```
+
+It can also be used in a `relation.field` condition, which joins the items and so returns an order once per matching item; prefer `-exists`. A `many_to_many` relation cannot be used in conditions, ordering or `-exists` (error `TCLDB RELATION`).
+
+**Changing many_to_many links.** These methods accept entities of the related class or keys, run in a transaction (joining the current one, or `-transaction $conn`), and clear the cached relation:
+
+```tcl
+$post link_many tags $tcl $db 7      ;# add links; existing ones are ignored -> number added
+$post unlink_many tags $db           ;# remove links -> number removed
+$post set_many tags [list $tcl 9]    ;# replace the whole set -> {added removed}
+$post set_many tags {}               ;# remove every link
+$post link_many tags $tcl -transaction $conn
+```
+
+The entity must have a key, and related entities must be saved. Only the join table is changed; the related rows are never inserted or deleted. For `has_many`, set the foreign key on the item (`$item related order $order`, or `$item prop order_id ...`) and save it.
+
 ### Transactions in models
 
 ```tcl
@@ -540,7 +658,7 @@ set cols {id {id_ int key} name {name_ string}}
 # sql {SELECT ... WHERE X0.name_ = :_p1 AND X0.id_ > :_p2} params {_p1 Ana _p2 3} layout {...}
 ```
 
-It also accepts `-count`, `-groupby`, `-cols`, `-alias`, `-join`, `-native`, `-fetch`, `-list`, `-exists`, `-not_exists` and `-dialect sqlite3|mysql|postgres`. `::tcldb::sqlbuilder::expand_lists sql params names ?dialect?` expands list parameters in any SQL. Relations are described either with static specs (`-relations`) or with a resolver command (`-resolver`):
+It also accepts `-count`, `-groupby`, `-cols`, `-alias`, `-join`, `-native`, `-fetch`, `-list`, `-exists`, `-not_exists`, `-extra {sql ...}` (raw select expressions added after the columns, outside the layout) and `-dialect sqlite3|mysql|postgres`. `::tcldb::sqlbuilder::expand_lists sql params names ?dialect?` expands list parameters in any SQL. Relations are described either with static specs (`-relations`) or with a resolver command (`-resolver`):
 
 ```tcl
 set rels {
@@ -574,6 +692,37 @@ tcldb::migrations::run ./migrations $ds      ;# another DataSource
 - Each file runs in a transaction along with its entry in `tcldb_migrations`. A file that fails is not marked as applied. DDL is transactional on SQLite and PostgreSQL, but not on MySQL.
 - Files are split into statements on `;`, ignoring `--` and `/* */` comments and quoted strings. Statements that contain `;` themselves, such as trigger bodies, are not supported.
 
+### Rollback
+
+A file can have a `-- down` line (alone on its line; any case and surrounding spaces are accepted). What is before it is applied by `run`; what is after it undoes the migration. Files without it work as before, but cannot be rolled back.
+
+```sql
+CREATE TABLE tag (id_ integer primary key, name_ text not null);
+CREATE INDEX tag_name ON tag (name_);
+-- down
+DROP INDEX tag_name;
+DROP TABLE tag;
+```
+
+```tcl
+tcldb::migrations::rollback ./migrations          ;# undo the last applied migration -> {3}
+tcldb::migrations::rollback ./migrations 2        ;# undo the last 2 -> {3 2}
+tcldb::migrations::rollback ./migrations 1 $ds    ;# another DataSource
+```
+
+- Migrations are undone from the highest applied version down. Each runs its down part in a transaction together with the removal of its entry in `tcldb_migrations`, so a failing down part leaves the migration applied.
+- Every migration to undo is checked first. If one has no `-- down` part, or its file is missing, the error is `TCLDB MIGRATION` with its version and nothing is undone.
+- It returns the versions undone (empty when nothing is applied).
+
+### Status
+
+```tcl
+tcldb::migrations::status ./migrations
+# {version 1 file ./migrations/001.sql applied 1 down 1} {version 2 file ... applied 0 down 0}
+```
+
+One dict per migration, in version order: `version`, `file`, `applied` (0/1) and `down` (1 when the file has a `-- down` part). A version recorded as applied whose file is missing is listed with an empty `file`.
+
 ## Errors
 
 Errors raised by tcldb have an `-errorcode` that starts with `TCLDB`:
@@ -590,7 +739,7 @@ Errors raised by tcldb have an `-errorcode` that starts with `TCLDB`:
 | `TCLDB RELATION` | Unknown relation, related class not found, wrong entity type |
 | `TCLDB FIELD` | Unknown field |
 | `TCLDB DATASOURCE` | No DataSource configured |
-| `TCLDB MIGRATION` | Invalid or duplicated migration file name |
+| `TCLDB MIGRATION` | Invalid or duplicated migration file name; a migration to roll back has no down part or no file |
 
 ```tcl
 try {
@@ -605,7 +754,7 @@ try {
 - **Empty means NULL in models.** NULL columns are loaded as `""`. Insert leaves empty fields out, so database defaults and autoincrement apply. Update writes empty fields as NULL.
 - **Entities are TclOO objects.** Call `destroy` on them when you no longer need them, for example after going through a large `find_all`.
 - **SQLite `:memory:`.** Every connection is a separate database, so use `pool_size 1`.
-- **Relations.** Only `belongs_to` and `has_one`; no collections.
+- **Relations.** Collections (`has_many`, `many_to_many`) are loaded with separate queries, never joined into the parent rows. `many_to_many` cannot be used in conditions; the join table has no model.
 - **Tested on SQLite and MySQL 8.4; PostgreSQL is untested.** Its code paths (generated ids, `OFFSET` without `LIMIT`, the empty-list subquery for `IN`) have not run against a real server. The empty-list subquery returns an untyped `NULL` and may need a cast there.
 - **MySQL DDL is not transactional.** If a migration fails after a `CREATE TABLE`, the table stays even though the migration is not marked as applied.
 - **Logging.** Uses tcllib's `logger` with the services `::tcldb::db`, `::tcldb::sql`, `::tcldb::record`, `::tcldb::migrations` and `::tcldb::connection::pool`. For example, `logger::setlevel warn` silences debug output.
