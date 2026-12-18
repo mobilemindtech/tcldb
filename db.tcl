@@ -26,7 +26,16 @@ namespace eval ::tcldb::db {
     }
     set code [catch {uplevel #$level $body} result opts]
     switch -- $code {
-      0 - 2 { return $result }
+      0 { return $result }
+      2 {
+        # return -code error -level N from a proc of the body (as a
+        # validation helper does) is an error: roll back. A plain return
+        # leaves the body only, and the transaction commits
+        if {[dict getdef $opts -code 0] == 1} {
+          return -code error -errorcode [dict getdef $opts -errorcode NONE] $result
+        }
+        return $result
+      }
       1 { return -options $opts $result }
       default {
         return -code error -errorcode {TCLDB TX} "break/continue not allowed in transaction body"
@@ -114,20 +123,15 @@ oo::define ::tcldb::db::DataSource {
   # Run a statement. mode: rows | dicts | rowcount
   method Run {conn sql params mode} {
     my Log $conn $sql $params
-    set stmt [[$conn handle] prepare $sql]
+    set rs [[$conn prepare $sql] execute $params]
     try {
-      set rs [$stmt execute $params]
-      try {
-        switch -- $mode {
-          rows     { return [$rs allrows -as lists] }
-          dicts    { return [$rs allrows -as dicts] }
-          rowcount { return [$rs rowcount] }
-        }
-      } finally {
-        $rs close
+      switch -- $mode {
+        rows     { return [$rs allrows -as lists] }
+        dicts    { return [$rs allrows -as dicts] }
+        rowcount { return [$rs rowcount] }
       }
     } finally {
-      $stmt close
+      $rs close
     }
   }
 

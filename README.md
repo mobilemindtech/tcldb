@@ -209,6 +209,8 @@ $ds with_transaction conn {
   $ds insert person {name_ Ana}
   $ds insert person {name_ Bob}
 }                                   ;# commit, or rollback if the body raises an error
+                                    ;# (also return -code error from a proc called in it;
+                                    ;# a plain return leaves the body and commits)
 
 # the connection variable is optional
 $ds with_transaction {
@@ -635,3 +637,9 @@ Optional variables: `TCLDB_MYSQL_HOST` (default `localhost`), `TCLDB_MYSQL_PORT`
 ## License
 
 [Apache License 2.0](LICENSE)
+
+## Prepared statements
+
+Each connection keeps the statements it prepared (up to 200, by SQL text) and
+runs them again with new parameters: the SQL is parsed once per connection,
+not once per query. They are closed with the connection.

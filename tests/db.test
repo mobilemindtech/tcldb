@@ -384,6 +384,38 @@ test tx_with_new_transaction {} -setup {
   $ds destroy
 } -result kept
 
+test tx_return_code_error_rolls_back {a helper that does return -code error -level 2} -setup {
+  set ds [setup_ds]
+} -body {
+  proc fail_in_caller {} { return -code error -level 2 -errorcode {MY ERR} "nope" }
+  proc work {ds} {
+    $ds with_transaction {
+      $ds insert person {name_ gone}
+      fail_in_caller
+    }
+    return "not reached"
+  }
+  set r [catch {work $ds} err opts]
+  list $r $err [dict get $opts -errorcode] [names $ds]
+} -cleanup {
+  $ds destroy
+} -result {1 nope {MY ERR} {}}
+
+test tx_plain_return_commits {} -setup {
+  set ds [setup_ds]
+} -body {
+  proc work {ds} {
+    $ds with_transaction {
+      $ds insert person {name_ kept}
+      return
+    }
+    return after
+  }
+  list [work $ds] [names $ds]
+} -cleanup {
+  $ds destroy
+} -result {after kept}
+
 test tx_exec_with_tx_compat {} -setup {
   set ds [setup_ds]
 } -body {

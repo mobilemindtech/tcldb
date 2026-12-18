@@ -154,5 +154,19 @@ test sqlite_immediate {begin takes the write lock} -setup {
   $pool destroy
 } -result {1 2 1 1}
 
+test connection_prepare_cache {the same SQL reuses the statement, with other parameters} -setup {
+  set pool [new_pool]
+} -body {
+  set c [$pool acquire]
+  [$c handle] allrows {create table t (x int)}
+  set s1 [$c prepare {insert into t values (:x)}]
+  [$s1 execute {x 1}] close
+  set s2 [$c prepare {insert into t values (:x)}]
+  [$s2 execute {x 2}] close
+  list [expr {$s1 eq $s2}] [[$c handle] allrows -as lists {select x from t order by x}]
+} -cleanup {
+  $pool destroy
+} -result {1 {1 2}}
+
 cleanup_dbs
 cleanupTests

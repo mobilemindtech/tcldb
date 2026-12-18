@@ -31,7 +31,7 @@ if {![info object isa class ::tcldb::Connection]} {
 # A pooled connection: wraps the tdbc handle and keeps track of how many
 # operations are currently using it (refcount) and of the transaction state.
 oo::define ::tcldb::Connection {
-  variable Handle Id Driver ShowSql RefCount InTx Immediate
+  variable Handle Id Driver ShowSql RefCount InTx Immediate Stmts
 
   constructor {args} {
     set Handle  [dict get $args handle]
@@ -41,6 +41,23 @@ oo::define ::tcldb::Connection {
     set Immediate [dict getdef $args immediate 0]
     set RefCount 0
     set InTx 0
+    set Stmts [dict create]
+  }
+
+  # A prepared statement of the SQL, kept for the next uses (at most
+  # 200; the oldest is closed). Do not close it: the connection does
+  method prepare {sql} {
+    if {[dict exists $Stmts $sql]} {
+      return [dict get $Stmts $sql]
+    }
+    set stmt [$Handle prepare $sql]
+    if {[dict size $Stmts] >= 200} {
+      set old [lindex [dict keys $Stmts] 0]
+      catch {[dict get $Stmts $old] close}
+      dict unset Stmts $old
+    }
+    dict set Stmts $sql $stmt
+    return $stmt
   }
 
   method handle {} { return $Handle }
@@ -98,6 +115,8 @@ oo::define ::tcldb::Connection {
   }
 
   method close {} {
+    dict for {sql stmt} $Stmts { catch {$stmt close} }
+    set Stmts [dict create]
     catch {$Handle close}
   }
 }
