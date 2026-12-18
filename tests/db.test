@@ -569,4 +569,21 @@ test tcldb_init {} -body {
 } -result {1 sqlite3}
 
 cleanup_dbs
+test on_query_hook {called after each statement, with the time and whether it worked} -setup {
+  set ::seen {}
+  proc ::seen_hook {sql us ok} { lappend ::seen [list [string range $sql 0 5] [string is entier $us] $ok] }
+  ::tcldb::db::on_query ::seen_hook
+} -body {
+  set ds [::tcldb::db::DataSource new driver sqlite3 connection_args :memory: pool_size 1]
+  $ds exec {CREATE TABLE h (x int)}
+  $ds select {SELECT x FROM h}
+  catch {$ds select {SELECT nope FROM h}}
+  ::tcldb::db::on_query ::seen_hook -remove
+  $ds select {SELECT x FROM h}
+  $ds close
+  set ::seen
+} -cleanup {
+  rename ::seen_hook {}
+} -result {{CREATE 1 1} {SELECT 1 1} {SELECT 1 0}}
+
 cleanupTests

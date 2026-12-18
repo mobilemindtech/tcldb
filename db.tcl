@@ -17,6 +17,19 @@ namespace eval ::tcldb::db {
 
   variable log [logger::init ::tcldb::db]
 
+  # Commands called after each statement of this interpreter (metrics,
+  # tracing): cmd sql microseconds ok
+  variable QueryHooks {}
+
+  # on_query CMD: add a hook; on_query CMD -remove: take it out
+  proc on_query {cmd args} {
+    variable QueryHooks
+    set QueryHooks [lsearch -all -inline -not -exact $QueryHooks $cmd]
+    if {"-remove" ni $args} { lappend QueryHooks $cmd }
+    return
+  }
+  namespace export on_query
+
   namespace export DataSource
 
   # Evaluate a transaction body in the caller frame (used by with_transaction)
@@ -123,6 +136,22 @@ oo::define ::tcldb::db::DataSource {
   # Run a statement. mode: rows | dicts | rowcount
   method Run {conn sql params mode} {
     my Log $conn $sql $params
+    if {![llength $::tcldb::db::QueryHooks]} {
+      return [my Execute $conn $sql $params $mode]
+    }
+    set t [clock microseconds]
+    set ok [expr {![catch {my Execute $conn $sql $params $mode} result opts]}]
+    set us [expr {[clock microseconds] - $t}]
+    foreach h $::tcldb::db::QueryHooks {
+      if {[catch {{*}$h $sql $us $ok} err]} {
+        variable ::tcldb::db::log
+        ${log}::warn "query hook $h: $err"
+      }
+    }
+    return -options $opts $result
+  }
+
+  method Execute {conn sql params mode} {
     set rs [[$conn prepare $sql] execute $params]
     try {
       switch -- $mode {
